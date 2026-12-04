@@ -10,8 +10,8 @@
         "jepq": 0.15,
         "tlt": 0.0
       },
-      "breakdown": "trend BELOW 50d SMA \u00b7 vol 134% \u00b7 RSI 47 \u00b7 ADX 32 \u00b7 ER 0.04 \u00b7 VIX 19",
-      "updated": "2026-12-03T20:42:55.699007Z"
+      "breakdown": "trend BELOW 50d SMA \u00b7 vol 134% \u00b7 RSI 47 \u00b7 ADX 32 \u00b7 ER 0.04 \u00b7 VIX 18",
+      "updated": "2026-12-04T10:24:57.603717Z"
     },
     "85TQQQ10Rebalance": {
       "asof": "2026-12-03",
@@ -23,8 +23,8 @@
         "jepq": 0.15,
         "tlt": 0.0
       },
-      "breakdown": "trend BELOW 50d SMA \u00b7 vol 134% \u00b7 RSI 47 \u00b7 ADX 32 \u00b7 ER 0.04 \u00b7 VIX 19",
-      "updated": "2026-12-03T20:42:55.730362Z"
+      "breakdown": "trend BELOW 50d SMA \u00b7 vol 134% \u00b7 RSI 47 \u00b7 ADX 32 \u00b7 ER 0.04 \u00b7 VIX 18",
+      "updated": "2026-12-04T10:24:57.627555Z"
     }
   },
   "alertConfigSig": "3a009fb8d88d0394b568e701a5d8af98"
