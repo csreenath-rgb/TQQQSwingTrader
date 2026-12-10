@@ -11,7 +11,7 @@
         "tlt": 0.0
       },
       "breakdown": "trend BELOW 50d SMA \u00b7 vol 115% \u00b7 RSI 43 \u00b7 ADX 30 \u00b7 ER 0.15 \u00b7 VIX 21",
-      "updated": "2026-12-10T08:34:44.883596Z"
+      "updated": "2026-12-10T09:00:11.961603Z"
     },
     "85TQQQ10Rebalance": {
       "asof": "2026-12-09",
@@ -24,7 +24,7 @@
         "tlt": 0.0
       },
       "breakdown": "trend BELOW 50d SMA \u00b7 vol 115% \u00b7 RSI 43 \u00b7 ADX 30 \u00b7 ER 0.15 \u00b7 VIX 21",
-      "updated": "2026-12-10T08:34:44.901191Z"
+      "updated": "2026-12-10T09:00:11.981687Z"
     }
   },
   "alertConfigSig": "3a009fb8d88d0394b568e701a5d8af98"
