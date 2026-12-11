@@ -16,5 +16,35 @@ p = planRebalance(100000, { TQQQ: 80000, JEPQ: 20000 }, [{ symbol: "TQQQ", weigh
 ok("outside band: rebalances", !p.skipped && p.orders.length > 0);
 p = planRebalance(100000, { TQQQ: 70500, JEPQ: 29500 }, [{ symbol: "TQQQ", weight: 0.7 }, { symbol: "JEPQ", weight: 0.3 }]);
 ok("no band: trades small drift (back-compat)", p.orders.length > 0 && !p.skipped);
+// ---- Cloudflare scheduler: signal + cadence helpers (paper-worker/signal.mjs) ----
+const S = await import("../paper-worker/signal.mjs");
+const { readFileSync } = await import("fs");
+const E = globalThis.Engine;
+const D = JSON.parse(readFileSync(new URL("../data/strategy_data.json", import.meta.url)));
+const cfgs = [S.ENGINE_DEFAULTS, { ...S.ENGINE_DEFAULTS, enginePct: 85, vixThresh: 35 }, { ...S.ENGINE_DEFAULTS, whipsaw: true, whipsawDetector: "either" }];
+let worst = 0, cases = 0;
+for (const cfg of cfgs) for (const k of [300, 1500, 3000, D.dates.length - 1]) {
+  const s = S.seriesFromDataset(D, D.dates[k + 1] || "9999-12-31");   // completed sessions up to k
+  const tw = S.computeTarget(s, cfg);
+  const ind = E.computeIndicators(D.tqqq, cfg.smaWindow, cfg.rsiWindow, cfg.volWindow);
+  ind.adx = E.computeADX(D.tqqq_high, D.tqqq_low, D.tqqq_close, cfg.adxWindow); ind.er = E.computeER(D.tqqq, cfg.erWindow);
+  const ref = E.targetWeights(k, ind, D, cfg); cases++;
+  for (const a of ["tqqq", "sqqq", "jepq", "tlt", "h"]) worst = Math.max(worst, Math.abs(tw[a] - ref[a]));
+}
+ok(`scheduler signal == backtest targetWeights (${cases} cases, worst ${worst.toExponential(1)})`, worst < 1e-12);
+let mism = 0;
+for (let i = 1; i < D.dates.length; i++) { const bt = E.runBacktest ? (new Date(D.dates[i] + "T00:00:00Z").getUTCDay() < new Date(D.dates[i - 1] + "T00:00:00Z").getUTCDay()) : false; if (bt !== S.cadenceDue("weekly", D.dates[i], D.dates[i - 1])) mism++; }
+ok("weekly cadence == backtest week boundary on every session since 2010", mism === 0);
+ok("weekly: Monday after Friday trades; Tuesday doesn't", S.cadenceDue("weekly", "2026-12-14", "2026-12-11") && !S.cadenceDue("weekly", "2026-12-15", "2026-12-14"));
+ok("weekly: Tuesday after a Monday holiday trades", S.cadenceDue("weekly", "2026-01-20", "2026-01-16"));
+ok("monthly: only the first session of a month", S.cadenceDue("monthly", "2026-12-01", "2026-11-30") && !S.cadenceDue("monthly", "2026-12-02", "2026-12-01"));
+ok("signal/daily: every session", S.cadenceDue("signal", "2026-12-15", "2026-12-14") && S.cadenceDue("daily", "2026-12-15", "2026-12-14"));
+ok("US-Eastern date: 13:00 UTC Dec 11 -> Dec 11", S.etDate(Date.UTC(2026, 11, 11, 13)) === "2026-12-11");
+ok("US-Eastern date: 03:00 UTC Dec 12 -> still Dec 11", S.etDate(Date.UTC(2026, 11, 12, 3)) === "2026-12-11");
+ok("series uses completed sessions only (excludes today)", S.seriesFromDataset(D, D.dates.at(-1)).dates.at(-1) === D.dates.at(-2));
+const tt = S.toTargets({ tqqq: 0.2, sqqq: 0.6, tlt: 0, jepq: 0.2 }, "jepq");
+ok("targets: anchor ticker, zero weights dropped", tt.length === 3 && tt[2].symbol === "JEPQ" && tt[1].weight === 0.6);
+ok("band applies only in signal mode", S.bandFor({ rebalance: "signal", rebalanceBand: 10 }) === 0.1 && S.bandFor({ rebalance: "weekly", rebalanceBand: 10 }) === 0);
+
 console.log("\n" + (fails ? fails + " FAILURES" : "ALL PAPER TESTS PASSED"));
 process.exit(fails ? 1 : 0);

@@ -1,12 +1,11 @@
-name: Strategy rebalance alerts
+name: Strategy rebalance alerts (manual fallback)
 
-# Friday 15:45 America/New_York. GitHub cron is UTC and ignores DST, so we list
-# both offsets; state.json de-dupes so you never get two alerts for one signal.
+# Signal alerts now run in the Cloudflare Worker after each close (paper-worker/wrangler.toml, 21:30 UTC),
+# with instant Telegram; emails are sent by the "Paper rebalance notifier" workflow from the Worker's log.
+# This workflow no longer runs on a schedule (that would send duplicates). Keep it as a manual fallback:
+# Actions -> Strategy rebalance alerts -> Run workflow.
 on:
-  schedule:
-    - cron: "45 19 * * 1-5"   # weekdays 15:45 ET while EDT (UTC-4)
-    - cron: "45 20 * * 1-5"   # weekdays 15:45 ET while EST (UTC-5)
-  workflow_dispatch:         # manual "Run workflow" button (use to test)
+  workflow_dispatch:
     inputs:
       force:
         description: "Send a test alert even if the allocation has not changed"

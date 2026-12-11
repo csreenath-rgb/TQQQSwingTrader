@@ -61,7 +61,15 @@ def main():
     for k in d["anchors"]:
         assert len(d["anchors"][k]) == L, ("anchor " + k, len(d["anchors"][k]), L)
     json.dump(d, open(DATA, "w"), separators=(",", ":"))
+    write_tail(d)
     print(f"Appended {len(new)} bar(s): {new[0]}..{new[-1]}; n={L}; end={d['meta']['end']}")
+
+def write_tail(d, rows=320):
+    """Compact recent-history file the Cloudflare Worker uses as a fallback signal source (small = cheap to parse)."""
+    keys = ("dates", "tqqq", "tqqq_high", "tqqq_low", "tqqq_close", "vix")
+    tail = {k: d[k][-rows:] for k in keys}
+    tail["end"] = d["dates"][-1]
+    json.dump(tail, open(os.path.join(os.path.dirname(DATA), "signal_tail.json"), "w"), separators=(",", ":"))
 
 if __name__ == "__main__":
     main()

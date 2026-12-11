@@ -718,7 +718,7 @@
   }
   function renderAlerts() {
     $("alertsHost").innerHTML =
-      `<div class="callout">The dashboard runs <b>inside a sandbox</b> and cannot send messages itself. Live alerts run on <b>GitHub Actions</b>, which re-checks this exact signal logic on a schedule and emails/Telegrams you only when the target allocation changes.</div>
+      `<div class="callout">The dashboard runs <b>inside a sandbox</b> and cannot send messages itself. Live alerts run in your <b>Cloudflare Worker</b> every weekday after the close (5:30 PM EDT / 4:30 PM EST), using this exact signal logic, and message you only when a strategy's target allocation changes &mdash; Telegram instantly, email via the GitHub notifier.</div>
       <div class="two-col"><div><b>One-time setup</b>
       <ol style="margin:6px 0 0;padding-left:18px;line-height:1.7">
         <li>Push this folder to a GitHub repo.</li>
@@ -796,7 +796,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   function setPaperStatus(msg, warn) { const e = $("paperStatus"); if (e) { e.innerHTML = msg; e.style.color = warn ? "var(--red)" : "var(--muted)"; } }
   async function paperConnect() {
     setPaperStatus("Connecting&hellip;");
-    try { const d = await paperFetch("/account"); renderPaperAccount(d); setPaperStatus("Connected to your Alpaca paper account."); }
+    try { const d = await paperFetch("/account"); renderPaperAccount(d); setPaperStatus("Connected to your Alpaca paper account."); paperRuns(); }
     catch (e) { setPaperStatus("Couldn't reach the worker: " + e.message + ". (Live trading works on the hosted site; this in-app preview can't reach external services.)", true); }
   }
   async function paperExecute() {
@@ -880,18 +880,52 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   }
   function renderPaperPanel() {
     $("paperHost").innerHTML =
-      "<div class='callout'>Executes the strategy's current target allocation on an <b>Alpaca paper</b> account via your own Cloudflare Worker (your keys stay in the worker, never in this page). See <code>paper-worker/README.md</code> to deploy it. Live trading runs on the <b>hosted site</b>; this in-app preview can't reach external services. <i>Optional:</i> a <code>paper-rebalance</code> GitHub Action can auto-rebalance on a schedule.</div>" +
+      "<div class='callout'>Executes the strategy's current target allocation on an <b>Alpaca paper</b> account via your own Cloudflare Worker (your keys stay in the worker, never in this page). See <code>paper-worker/README.md</code> to deploy it. Live trading runs on the <b>hosted site</b>; this in-app preview can't reach external services. The Worker also <b>auto-rebalances</b> the active strategy every weekday before the open (fills at the open).</div>" +
       "<div class='ctl'><label>Worker URL</label><input id='paperUrl' placeholder='https://your-worker.workers.dev' style='width:230px'></div>" +
       "<div class='ctl'><label>Access token <span class='hint'>(optional)</span></label><input id='paperToken' placeholder='if set on the worker' style='width:230px'></div>" +
       "<div class='ctl'><label>Active strategy <span class='hint'>(paper &amp; auto-rebalance)</span></label><select id='paperActiveSel' style='width:230px'></select></div>" +
-      "<div class='btn-row'><button class='btn' id='btnPaperConnect'>Save &amp; connect</button><button class='btn primary' id='btnPaperExec'>Rebalance paper account to current target</button><button class='btn' id='btnPaperHistory'>Trade history</button></div>" +
-      "<div class='nl-status' id='paperStatus'></div><div id='paperResult'></div><div id='paperHistory'></div><div id='paperAccount' style='margin-top:10px'></div>";
+      "<div class='btn-row'><button class='btn' id='btnPaperConnect'>Save &amp; connect</button><button class='btn primary' id='btnPaperExec'>Rebalance paper account to current target</button><button class='btn' id='btnPaperHistory'>Trade history</button><button class='btn ghost' id='btnPaperDry'>Preview scheduled trade (dry run)</button><button class='btn ghost' id='btnPaperNotify'>Send test notification</button></div>" +
+      "<div class='nl-status' id='paperStatus'></div><div id='paperResult'></div><div id='paperHistory'></div><div id='paperAccount' style='margin-top:10px'></div><div id='paperRuns' style='margin-top:10px'></div>";
     $("paperUrl").value = paperCfg.url || ""; $("paperToken").value = paperCfg.token || "";
     const pas = $("paperActiveSel");
     if (pas) { renderPaperActiveSel(); pas.onchange = () => { paperCfg.activeId = pas.value; savePaperCfg(); if (pas.value !== "__worker") pushActiveStrategy(); else setPaperStatus("Following the Worker's active strategy: " + (workerActive ? workerActive.name : "—")); }; }
     $("btnPaperConnect").onclick = () => { paperCfg.url = $("paperUrl").value.trim(); paperCfg.token = $("paperToken").value.trim(); savePaperCfg(); paperConnect(); };
     $("btnPaperExec").onclick = paperExecute;
     $("btnPaperHistory").onclick = paperHistory;
+    $("btnPaperDry").onclick = paperDryRun;
+    $("btnPaperNotify").onclick = async () => {
+      setPaperStatus("Sending a test notification from the Worker&hellip;");
+      try { const r = await paperFetch("/notify-test", { method: "POST", body: "{}" }); setPaperStatus("Telegram: <b>" + r.telegram + "</b> &middot; Instant email trigger: <b>" + r.instantEmail + "</b>", /FAILED/.test(r.telegram + r.instantEmail)); }
+      catch (e) { setPaperStatus("Test unavailable: " + e.message + " (deploy the updated Worker: npx wrangler deploy).", true); }
+    };
+  }
+  // Scheduled rebalancing runs in the Worker (Cloudflare cron, weekdays before the open). Show its log.
+  const RUN_LABEL = { "traded": "Traded", "skipped-band": "No trade (within band)", "skipped-cadence": "No trade (not a rebalance day)",
+    "error": "ERROR", "dry-run": "Preview", "not-a-trading-day": "Market closed today", "already-ran": "Already ran today" };
+  const fmtTargets = t => (t || []).map(x => x.symbol + " " + Math.round(x.weight * 100) + "%").join(", ");
+  async function paperRuns() {
+    const host = $("paperRuns"); if (!host) return;
+    try {
+      const runs = ((await paperFetch("/runs")).runs || []).slice(0, 8);
+      if (!runs.length) { host.innerHTML = "<div class='legend-note'>Automated rebalancing (Cloudflare scheduler): no runs logged yet. It runs weekdays at 9:00 AM EDT / 8:00 AM EST and orders fill at the open.</div>"; return; }
+      const rows = runs.map(r => "<tr><td style='text-align:left'>" + r.session + "</td><td style='text-align:left;font-weight:600;color:" + (r.status === "error" ? "var(--red)" : r.status === "traded" ? "var(--green)" : "var(--muted)") + "'>" + (RUN_LABEL[r.status] || r.status) + "</td><td style='text-align:left'>" + (r.strategy || "") + "</td><td style='text-align:left'>" + fmtTargets(r.targets) + "</td><td style='text-align:left'>" +
+        (r.error ? "<span style='color:var(--red)'>" + r.error + "</span>" : (r.results && r.results.length ? r.results.map(x => x.symbol + " " + (x.side || x.action || "") + (x.notional ? " " + money(x.notional) : "") + (x.ok ? "" : " (failed)")).join("; ") : (r.drift != null ? "drift " + (Math.round(r.drift * 1000) / 10) + "%" : ""))) + "</td></tr>").join("");
+      host.innerHTML = "<div class='legend-note' style='margin-bottom:4px'><b>Automated runs</b> &mdash; Cloudflare scheduler, weekdays before the open (signal from the prior close, fills at the open).</div>" +
+        "<div class='scroll-x'><table class='cmp'><thead><tr><th style='text-align:left'>Session</th><th style='text-align:left'>Outcome</th><th style='text-align:left'>Strategy</th><th style='text-align:left'>Target</th><th style='text-align:left'>Orders / detail</th></tr></thead><tbody>" + rows + "</tbody></table></div>";
+    } catch (e) { host.innerHTML = "<div class='legend-note'>Automation log unavailable (" + e.message + "). Deploy the updated Worker (<code>npx wrangler deploy</code>) to enable the Cloudflare scheduler.</div>"; }
+  }
+  async function paperDryRun() {
+    setPaperStatus("Asking the Worker what the scheduler would do right now&hellip;");
+    try {
+      const r = await paperFetch("/run-now", { method: "POST", body: JSON.stringify({ dry: true }) });
+      if (r.status === "error") { setPaperStatus("Preview failed: " + r.error, true); return; }
+      if (r.status === "not-a-trading-day") { setPaperStatus("Market is closed today — the scheduler would do nothing.", false); return; }
+      const orders = (r.plan && r.plan.orders || []).map(o => o.symbol + " " + o.side + " " + money(o.notional)).concat((r.plan && r.plan.closes || []).map(s => s + " close"));
+      const what = r.status === "skipped-cadence" ? "no trade (not a rebalance day for this strategy's cadence)"
+        : (r.plan && r.plan.skipped) ? "no trade — within the " + Math.round((r.band || 0) * 100) + "% band (drift " + (Math.round((r.drift || 0) * 1000) / 10) + "%)"
+        : (orders.length ? "would place: " + orders.join("; ") : "no orders needed");
+      setPaperStatus("<b>Preview (" + (r.strategy || "active strategy") + ")</b>: signal from the " + r.signalDate + " close (" + r.source + "), target " + fmtTargets(r.targets) + " &rarr; " + what + ". Nothing was submitted.", false);
+    } catch (e) { setPaperStatus("Preview unavailable: " + e.message + " (deploy the updated Worker: npx wrangler deploy).", true); }
   }
 
   function renderPaperActiveSel() {

@@ -31,7 +31,33 @@ Your Alpaca keys live in the Worker as secrets — they are never in the web pag
 Market orders fill during market hours; outside hours Alpaca rejects them (the dashboard shows the error). Paper money only — not investment advice.
 
 
-## Optional: scheduled auto-rebalance
+## Scheduled auto-rebalance (Cloudflare Cron Triggers)
+
+The Worker rebalances your paper account itself every weekday before the open (`[triggers]` in
+`wrangler.toml`: 13:00 UTC, retry 13:15 UTC). It uses the strategy you mark **Active** in the dashboard,
+the same signal code as the backtest (`../src/engine.js`), trades only on market days, never on stale data,
+at most once per session, and orders fill at the 9:30 ET open. Deploy (no global install needed):
+
+```
+cd paper-worker
+npx wrangler login        # first time on this PC
+npx wrangler deploy
+```
+
+The Worker also sends the **signal alerts** every weekday after the close (21:30 UTC, retry 22:15 UTC) for the
+strategies ticked under *Live rebalance alerts* — only when a target allocation changes.
+
+Optional secrets (set from this folder; you're prompted for the value, which stays hidden):
+- `npx wrangler secret put TELEGRAM_BOT_TOKEN` and `npx wrangler secret put TELEGRAM_CHAT_ID` — instant Telegram
+  for trades, alerts and errors.
+- `npx wrangler secret put GH_DISPATCH_TOKEN` — a GitHub fine-grained token (this repo only, *Actions: Read and
+  write*) so the Worker starts the email notifier immediately instead of waiting for GitHub's schedule.
+
+Check it any time with the dashboard's **Send test notification** and **Preview scheduled trade (dry run)**
+buttons, the **Automated runs** table, or `npx wrangler tail` for live logs. The GitHub `paper-rebalance`
+workflow now only emails trades, alerts and errors from the Worker's logs.
+
+## (Superseded) GitHub-scheduled auto-rebalance
 
 Instead of (or in addition to) the dashboard button, the repo includes
 `.github/workflows/paper-rebalance.yml`, which runs `alerts/paper_rebalance.py` on a schedule

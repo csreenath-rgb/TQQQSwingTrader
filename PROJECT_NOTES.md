@@ -54,10 +54,27 @@ and trades on Alpaca **paper** money.
   uses close-to-close). Earlier versions filled at the signal day's close, which gave every trade the overnight
   gap for free and overstated returns badly (active strategy since Jun-2026: +24.6% simulated vs −16% next-open
   vs −5.8% actual). Tax holding period fixed to 252 trading days (= 1 calendar year).
-- Live scheduling reality: GitHub runs the scheduled workflows 10–13 h late (cron 19:50 UTC → orders submitted
-  ~08:00–09:00 UTC next day, filled at the open) and occasionally skips days, so live trades can land a day
-  later than the model. The Paper panel overlays actual equity vs the active strategy simulated with next-open
-  fills from the same start equity; gaps between the two lines are scheduling/execution effects.
+- Live scheduling (Dec 2026): GitHub ran scheduled workflows 10–13 h late and skipped days, so **trading moved
+  into the Cloudflare Worker** (`scheduled()` in `paper-worker/worker.js`, Cron Triggers in `wrangler.toml`:
+  `0 13 * * 1-5` + retry `15 13 * * 1-5` UTC = before the 9:30 ET open in both EDT and EST). Each run: Alpaca
+  market calendar (trading days only) → active strategy from KV → prices from Yahoo (fallback
+  `data/signal_tail.json` via `DATA_URL`) that must end exactly on the previous session (never trades on stale
+  data) → target via `src/engine.js` (same code as the backtest) → cadence gate (next-open semantics) → band →
+  orders that fill at the open. At most one trade per session; every outcome is logged in KV (`/runs`, last 30).
+  `POST /run-now` = dry-run preview (dashboard button "Preview scheduled trade"). Telegram from the Worker is
+  optional (secrets `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID`). The GitHub `paper-rebalance.yml` is now a
+  **notifier only** (emails trades/errors from `/runs`, alarms if no run for >4 days) — it places no orders.
+- The Paper panel overlays actual equity vs the active strategy simulated with next-open fills from the same
+  start equity, and lists the scheduler's recent runs; gaps between the two lines are execution effects.
+- Signal alerts also run in the Worker (`signalAlerts()`; crons `30 21` + retry `15 22` UTC weekdays = after the
+  close, using that day's completed close). Same rules as `check_signal.py`: per alert strategy (falls back to the
+  active one), alert when the target moves more than its band (signal mode) or 0.5%; "settings changed" note;
+  state in KV `alertState` (seeded once from `alerts/state.json` via `STATE_URL`); messages logged to KV `alerts`.
+  Telegram is sent instantly by the Worker (secrets `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID`); email is sent by the
+  GitHub notifier (`paper-rebalance.yml`) from `/alerts` + `/runs`. Optional secret `GH_DISPATCH_TOKEN`
+  (fine-grained, Actions read & write) lets the Worker start that notifier immediately. `alerts.yml` is now
+  manual-only (fallback). Endpoints: `/alerts`, `POST /alerts-now` (dry preview), `POST /notify-test`.
+  Cloudflare Free plan limits cron triggers per account (we use 4).
 - Source of truth for the active strategy is the Worker (`/config` → activeStrategy): the dashboard opens on it
   (unless a "Default on open" is chosen) and the manual Rebalance button follows it.
 

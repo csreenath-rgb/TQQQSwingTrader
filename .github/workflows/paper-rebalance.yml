@@ -1,12 +1,11 @@
-name: Paper auto-rebalance (Alpaca)
+name: Paper rebalance notifier
 
-# Optional. Does nothing unless the PAPER_WORKER_URL secret is set.
-# Runs each weekday at 19:50 UTC (~15:50 ET EDT / ~14:50 ET EST). paper_rebalance.py gates by the
-# strategy's rebalance mode (daily/signal every day; weekly on the new-week boundary; monthly on month
-# change) so live rebalance timing matches the backtest chart.
+# Trading itself runs in the Cloudflare Worker on a cron (pre-market, fills at the open) — see
+# paper-worker/wrangler.toml. This workflow places NO orders: it reads the Worker's run log and emails each new
+# trade or error, and raises an alarm if the automation goes quiet. GitHub's scheduling delays don't matter here.
 on:
   schedule:
-    - cron: "50 19 * * 1-5"
+    - cron: "30 16,22 * * 1-5"
   workflow_dispatch:
 
 permissions:
@@ -17,14 +16,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  rebalance:
+  notify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Compute target & rebalance paper account
+      - name: Email new paper trades / errors from the Worker's run log
         env:
           PAPER_WORKER_URL: ${{ secrets.PAPER_WORKER_URL }}
           PAPER_ACCESS_TOKEN: ${{ secrets.PAPER_ACCESS_TOKEN }}
