@@ -74,7 +74,14 @@ and trades on Alpaca **paper** money.
   GitHub notifier (`paper-rebalance.yml`) from `/alerts` + `/runs`. Optional secret `GH_DISPATCH_TOKEN`
   (fine-grained, Actions read & write) lets the Worker start that notifier immediately. `alerts.yml` is now
   manual-only (fallback). Endpoints: `/alerts`, `POST /alerts-now` (dry preview), `POST /notify-test`.
-  Cloudflare Free plan limits cron triggers per account (we use 4).
+  Cloudflare Free plan limits cron triggers per account (we use 3, consolidated below).
+- Execution timing is honored live (Dec 2026). `executeTiming: "nextOpen"` → `autoRebalance` at `0,15 13` UTC
+  (orders fill at the open). `executeTiming: "sameClose"` → `closeRebalance` on `*/5 16-20` UTC: exits immediately
+  unless the active strategy is same-day; otherwise acts once when Alpaca's clock says the close is 10–20 min away
+  (DST + half-days handled), uses today's live price (≤20 min old, else no trade) as the provisional close via
+  `patchToday`, same cadence/band rules as the backtest's same-day mode, market orders that fill immediately.
+  The morning job skips same-day strategies (no double trade). Residual gap: the backtest's same-day mode fills at
+  the exact close; live fills ~15 min earlier. Alerts run at `15,45 21` UTC (retry at :45 reports errors).
 - Source of truth for the active strategy is the Worker (`/config` → activeStrategy): the dashboard opens on it
   (unless a "Default on open" is chosen) and the manual Rebalance button follows it.
 

@@ -1,5 +1,5 @@
 import { planRebalance } from "./rebalance.mjs";
-import { ENGINE_DEFAULTS, etDate, parseYahoo, buildSeries, seriesFromDataset, computeTarget, toTargets, cadenceDue, bandFor } from "./signal.mjs";
+import { ENGINE_DEFAULTS, etDate, parseYahoo, buildSeries, seriesFromDataset, computeTarget, toTargets, cadenceDue, bandFor, closeWindow, isSameDay, patchToday } from "./signal.mjs";
 const cors = o => ({ "Access-Control-Allow-Origin": o, "Access-Control-Allow-Methods": "GET,POST,OPTIONS", "Access-Control-Allow-Headers": "content-type,x-access-token", "Access-Control-Max-Age": "86400" });
 const json = (obj, status, o) => new Response(JSON.stringify(obj), { status: status || 200, headers: { "content-type": "application/json", ...cors(o) } });
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36";
@@ -122,6 +122,7 @@ export async function autoRebalance(env, opts = {}) {
     const prev = days.filter(d => d < today).pop();
     const cfg = await readConfig(env), act = cfg.activeStrategy;
     if (!act || !act.params) throw new Error("No active strategy saved on the Worker — choose one in the dashboard's Paper panel.");
+    if (isSameDay(act.params)) return { ...entry, status: "same-day-strategy" };   // traded by closeRebalance instead
     const p = { ...ENGINE_DEFAULTS, ...act.params };
     entry.strategy = act.name || "Active";
     const s = await loadSeries(env, today, prev);
@@ -145,6 +146,69 @@ export async function autoRebalance(env, opts = {}) {
   return entry;
 }
 
+// ---- scheduled job 1b: same-day strategies, ~15 minutes before the close --------------------------------
+// Only acts when the active strategy is set to "sameClose" (cheap exit otherwise, no API calls). Uses today's
+// live price as the provisional close (must be <= 20 min old), the same signal/cadence/band rules as the
+// backtest's same-day mode, and market orders that fill immediately. Fires on several ticks; trades once.
+async function loadSeriesIntraday(env, today, prev, nowMs) {
+  const tj = await yahooJSON("TQQQ"), vj = await yahooJSON("^VIX");
+  const T = patchToday(parseYahoo(tj), tj.chart.result[0].meta, today, prev);
+  const V = patchToday(parseYahoo(vj), vj.chart.result[0].meta, today, prev);
+  const s = buildSeries(T, V, today + "~");
+  const n = s.dates.length;
+  if (n < 150 || s.dates[n - 1] !== today || s.dates[n - 2] !== prev) throw new Error("Intraday series incomplete (ends " + s.dates[n - 1] + ", expected " + prev + " then " + today + ")");
+  const age = (nowMs / 1000 - ((tj.chart.result[0].meta || {}).regularMarketTime || 0)) / 60;
+  if (age > 20) throw new Error("Live TQQQ price is " + Math.round(age) + " min old — not trading on stale intraday data");
+  return { ...s, source: "yahoo-intraday", priceAgeMin: Math.round(age) };
+}
+export async function closeRebalance(env, opts = {}) {
+  const now = opts.now ? new Date(opts.now) : new Date();
+  const cfg = await readConfig(env), act = cfg.activeStrategy;
+  if (!act || !act.params || !isSameDay(act.params)) return { status: "not-same-day-strategy" };
+  const today = etDate(now.getTime());
+  const entry = { id: now.toISOString(), session: today, trigger: opts.trigger || "manual", dry: !!opts.dry, notified: false, timing: "sameClose", strategy: act.name || "Active" };
+  const runs = await readRuns(env);
+  let lastChance = true;
+  try {
+    if (!opts.dry && !opts.force && runs.some(r => r.session === today && !r.dry && r.status !== "error")) return { ...entry, status: "already-ran" };
+    const clock = await alpaca(env, "/v2/clock");
+    const w = closeWindow(clock, now.getTime());
+    entry.minutesToClose = Math.round(w.mins);
+    if (!opts.force && !w.inWindow) return { ...entry, status: "outside-window" };
+    lastChance = w.mins <= 11 || !!opts.force;
+    const { days } = await tradingDays(env, now);
+    const prev = days.filter(d => d < today).pop();
+    const p = { ...ENGINE_DEFAULTS, ...act.params };
+    let s;
+    try { s = await loadSeriesIntraday(env, today, prev, now.getTime()); }
+    catch (e) {
+      if (!entry.dry) throw e;   // previews outside market hours fall back to the last completed close
+      s = { ...buildSeries(parseYahoo(await yahooJSON("TQQQ")), parseYahoo(await yahooJSON("^VIX")), today + "~"), source: "last close (market not in session — the live run uses the price ~15 min before the close)" };
+    }
+    entry.signalDate = s.source === "yahoo-intraday" ? today + " (live, ~" + entry.minutesToClose + " min before close)" : s.dates[s.dates.length - 1];
+    entry.source = s.source;
+    const tw = computeTarget(s, p);
+    entry.h = Math.round(tw.h * 1000) / 1000; entry.flags = { safety: !!tw.safety, whipsaw: !!tw.whip, vetoed: !!tw.vetoed };
+    entry.targets = toTargets(tw, p.anchorKey);
+    if (!cadenceDue(p.rebalance, today, prev)) entry.status = "skipped-cadence";
+    else {
+      const r = await executeRebalance(env, entry.targets, bandFor(p), entry.dry);
+      Object.assign(entry, { equity: r.equity, drift: r.drift, band: r.band, plan: r.plan, results: r.results, canceled: r.canceled });
+      entry.status = entry.dry ? "dry-run" : (r.skipped ? "skipped-band" : "traded");
+    }
+  } catch (e) {
+    entry.status = "error"; entry.error = String(e.message || e);
+    if (!lastChance && !entry.dry) return entry;   // a later tick before the close will retry; don't log/notify yet
+  }
+  if (!entry.dry) {
+    const notify = entry.status === "traded" || entry.status === "error";
+    if (notify) entry.telegramSent = await telegram(env, describeRun(entry));
+    runs.unshift(entry); await writeRuns(env, runs);
+    if (notify) await kickEmailNotifier(env);
+  }
+  return entry;
+}
+
 // ---- scheduled job 2: after-close signal alerts --------------------------------------------------------
 // Mirrors alerts/check_signal.py: per alert strategy, alert only when its target moves by more than its band
 // (signal mode) or 0.5% (other modes); "settings changed" note when the alert selection changes.
@@ -156,6 +220,7 @@ function breakdown(tw, p) {
     + (tw.whip ? " · WHIPSAW→TLT" : "") + (tw.safety ? " · VIX-safety→TLT" : "") + (tw.vetoed ? " · OVERSOLD-VETO" : "");
 }
 function cadenceText(p) {
+  if (isSameDay(p)) return "Same-day setting: the Worker trades ~15 min before the close on the signal day, so this after-close alert confirms a change it already acted on" + (p.rebalance === "signal" ? ` (when drift exceeded the ${p.rebalanceBand != null ? p.rebalanceBand : 5}% band).` : ".");
   const m = p.rebalance || "weekly";
   if (m === "signal") return `Evaluated every trading day; rebalances at the next open (9:30 ET) when drift exceeds the ${p.rebalanceBand != null ? p.rebalanceBand : 5}% band.`;
   if (m === "daily") return "Rebalances at the next open (9:30 ET).";
@@ -264,7 +329,9 @@ export default {
       }
       if (url.pathname === "/run-now" && req.method === "POST") {   // defaults to a DRY run (computes, places nothing)
         const b = await req.json().catch(() => ({}));
-        return json(await autoRebalance(env, { dry: b.dry !== false, force: !!b.force, trigger: "manual" }), 200, o);
+        const act = (await readConfig(env)).activeStrategy;
+        const job = (act && act.params && isSameDay(act.params)) ? closeRebalance : autoRebalance;
+        return json(await job(env, { dry: b.dry !== false, force: job === closeRebalance ? true : !!b.force, trigger: "manual" }), 200, o);
       }
       if (url.pathname === "/alerts-now" && req.method === "POST") {   // defaults to a DRY run (computes, sends nothing)
         const b = await req.json().catch(() => ({}));
@@ -298,11 +365,14 @@ export default {
       return json({ error: "not found" }, 404, o);
     } catch (e) { return json({ error: e.message || String(e) }, 500, o); }
   },
-  // Cloudflare Cron Triggers (wrangler.toml), all UTC weekdays: 13:00/13:15 = pre-market rebalance (+retry);
-  // 21:30/22:15 = after-close signal alerts (+retry, which reports errors).
+  // Cloudflare Cron Triggers (wrangler.toml), UTC weekdays:
+  //   "0,15 13"   pre-market rebalance for next-open strategies (+retry)
+  //   "*/5 16-20" near-close rebalance for same-day strategies (no-op unless the active strategy is same-day)
+  //   "15,45 21"  after-close signal alerts (+retry at :45, which reports errors)
   async scheduled(event, env, ctx) {
-    const c = event.cron || "";
-    if (c.startsWith("30 21") || c.startsWith("15 22")) ctx.waitUntil(signalAlerts(env, { trigger: "cron " + c, final: c.startsWith("15 22") }));
+    const c = event.cron || "", min = new Date(event.scheduledTime || Date.now()).getUTCMinutes();
+    if (c.includes(" 21 ")) ctx.waitUntil(signalAlerts(env, { trigger: "cron " + c, final: min >= 45 }));
+    else if (c.startsWith("*/5")) ctx.waitUntil(closeRebalance(env, { trigger: "cron " + c }));
     else ctx.waitUntil(autoRebalance(env, { trigger: "cron " + c }));
   }
 };

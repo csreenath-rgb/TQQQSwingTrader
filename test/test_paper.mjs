@@ -46,5 +46,21 @@ const tt = S.toTargets({ tqqq: 0.2, sqqq: 0.6, tlt: 0, jepq: 0.2 }, "jepq");
 ok("targets: anchor ticker, zero weights dropped", tt.length === 3 && tt[2].symbol === "JEPQ" && tt[1].weight === 0.6);
 ok("band applies only in signal mode", S.bandFor({ rebalance: "signal", rebalanceBand: 10 }) === 0.1 && S.bandFor({ rebalance: "weekly", rebalanceBand: 10 }) === 0);
 
+// ---- same-day ("sameClose") near-close window + live-price patch ----
+const clk = (closeIso, open = true) => ({ is_open: open, next_close: closeIso });
+const W = (closeIso, nowIso, open) => S.closeWindow(clk(closeIso, open), Date.parse(nowIso)).inWindow;
+ok("near-close: 15 min before a 4 PM EST close is in the window", W("2026-12-11T16:00:00-05:00", "2026-12-11T20:45:00Z"));
+ok("near-close: 20 / 10 min before are in, 25 / 5 min are out", W("2026-12-11T16:00:00-05:00", "2026-12-11T20:40:00Z") && W("2026-12-11T16:00:00-05:00", "2026-12-11T20:50:00Z") && !W("2026-12-11T16:00:00-05:00", "2026-12-11T20:35:00Z") && !W("2026-12-11T16:00:00-05:00", "2026-12-11T20:55:00Z"));
+ok("near-close: summer (EDT) 4 PM close -> 19:45 UTC tick is in", W("2026-07-15T16:00:00-04:00", "2026-07-15T19:45:00Z"));
+ok("near-close: 1 PM half-day -> 17:45 UTC tick is in (EST)", W("2026-11-27T13:00:00-05:00", "2026-11-27T17:45:00Z"));
+ok("near-close: market closed -> never in window", !W("2026-12-11T16:00:00-05:00", "2026-12-11T20:45:00Z", false));
+ok("isSameDay only for sameClose", S.isSameDay({ executeTiming: "sameClose" }) && !S.isSameDay({ executeTiming: "nextOpen" }) && !S.isSameDay({}));
+const X = { adj: { "2026-12-10": 50 }, close: { "2026-12-10": 100, "2026-12-11": 95 }, high: { "2026-12-11": 96 }, low: { "2026-12-11": 94 } };
+S.patchToday(X, { regularMarketPrice: 93, regularMarketTime: Date.parse("2026-12-11T20:44:00Z") / 1000 }, "2026-12-11", "2026-12-10");
+ok("live price becomes today's provisional close on the adjusted basis", X.close["2026-12-11"] === 93 && X.adj["2026-12-11"] === 46.5 && X.low["2026-12-11"] === 93 && X.high["2026-12-11"] === 96);
+const Y = { adj: { "2026-12-10": 50 }, close: { "2026-12-10": 100, "2026-12-11": 95 }, high: {}, low: {} };
+S.patchToday(Y, { regularMarketPrice: 80, regularMarketTime: Date.parse("2026-12-10T20:59:00Z") / 1000 }, "2026-12-11", "2026-12-10");
+ok("a live price from another day is ignored", Y.close["2026-12-11"] === 95 && Y.adj["2026-12-11"] === 47.5);
+
 console.log("\n" + (fails ? fails + " FAILURES" : "ALL PAPER TESTS PASSED"));
 process.exit(fails ? 1 : 0);

@@ -71,4 +71,29 @@ export function cadenceDue(mode, today, lastSession) {
   return true;
 }
 
-export const bandFor = p => (p.rebalance === "signal") ? ((p.rebalanceBand != null ? +p.rebalanceBand : 5) / 100) : 0;
+// Same-day ("sameClose") strategies trade near the close: true while the market is open and the close is
+// more than `lo` and at most `hi` minutes away (Alpaca clock => handles DST and early-close half days).
+export function closeWindow(clock, nowMs, lo = 9, hi = 20) {
+  const mins = (Date.parse(clock.next_close) - nowMs) / 60000;
+  return { mins, inWindow: !!clock.is_open && mins > lo && mins <= hi };
+}
+export const isSameDay = p => (p && p.executeTiming) === "sameClose";
+
+// Intraday: make today's bar use the freshest live price (Yahoo meta.regularMarketPrice) as a provisional close,
+// expressed on the series' adjusted basis (adj/close ratio of the previous session), with high/low widened to it.
+export function patchToday(X, meta, today, prev) {
+  const m = meta || {};
+  if (m.regularMarketPrice != null && m.regularMarketTime && etDate(m.regularMarketTime * 1000) === today) {
+    const px = +m.regularMarketPrice;
+    X.close[today] = px;
+    X.high[today] = Math.max(X.high[today] != null ? X.high[today] : px, px);
+    X.low[today] = Math.min(X.low[today] != null ? X.low[today] : px, px);
+  }
+  if (X.close[today] != null) {
+    const r = (X.adj[prev] != null && X.close[prev]) ? X.adj[prev] / X.close[prev] : 1;
+    X.adj[today] = X.close[today] * r;
+  }
+  return X;
+}
+
+export const bandFor = p =>(p.rebalance === "signal") ? ((p.rebalanceBand != null ? +p.rebalanceBand : 5) / 100) : 0;

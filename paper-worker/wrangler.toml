@@ -18,13 +18,14 @@ STATE_URL = "https://raw.githubusercontent.com/csreenath-rgb/TQQQSwingTrader/mai
 # Repo whose email-notifier workflow the Worker can start (only used if GH_DISPATCH_TOKEN is set).
 GH_REPO = "csreenath-rgb/TQQQSwingTrader"
 
-# Schedules (replace GitHub's scheduler, which ran 10-13 h late). UTC, weekdays:
-#   13:00 = 9:00 AM EDT / 8:00 AM EST — pre-market auto-rebalance; orders fill at the 9:30 open (next-open model).
-#   13:15 = retry, only acts if the 13:00 attempt errored (one trade per session max).
-#   21:30 = 5:30 PM EDT / 4:30 PM EST — after-close signal alerts from today's completed close.
-#   22:15 = retry of the alert check; reports an error if it still can't get fresh data.
+# Schedules (replace GitHub's scheduler, which ran 10-13 h late). UTC, weekdays; 3 triggers (free-plan friendly):
+#   "0,15 13"   9:00 AM EDT / 8:00 AM EST (+15 min retry) — pre-market rebalance for NEXT-OPEN strategies; orders
+#               fill at the 9:30 open. Skips same-day strategies.
+#   "*/5 16-20" every 5 min in the afternoon — for SAME-DAY strategies only (otherwise exits immediately): trades
+#               once when Alpaca's clock says the close is 10-20 min away (handles DST and 1 PM half-days).
+#   "15,45 21"  5:15/5:45 PM EDT, 4:15/4:45 PM EST — after-close signal alerts (+retry that reports errors).
 [triggers]
-crons = ["0 13 * * 1-5", "15 13 * * 1-5", "30 21 * * 1-5", "15 22 * * 1-5"]
+crons = ["0,15 13 * * 1-5", "*/5 16-20 * * 1-5", "15,45 21 * * 1-5"]
 
 # Config store for dashboard-driven strategy selection (alerts + active paper strategy).
 # One-time setup:  wrangler kv namespace create CONFIG

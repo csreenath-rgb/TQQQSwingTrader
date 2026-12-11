@@ -59,7 +59,7 @@
     qyld: "QYLD — Nasdaq covered call", schd: "SCHD — dividend growth", bil: "BIL — 1-3mo T-bills (cash)", adx: "ADX — Adams Diversified Equity" };
   const DET_LABELS = { both: "ADX & ER (both, selective)", either: "ADX or ER (either)", adx: "ADX only", er: "Efficiency Ratio only" };
   const REBAL_LABELS = { weekly: "Weekly (Fri→Mon)", monthly: "Monthly", daily: "Daily", signal: "Signal-driven (daily eval, trade on drift)" };
-  const TIMING_LABELS = { nextOpen: "Next session's open (realistic — how the live paper account fills)", sameClose: "Same day's close (idealized — no overnight gap)" };
+  const TIMING_LABELS = { nextOpen: "Next session's open (realistic — how the live paper account fills)", sameClose: "Same day, ~15 min before the close (live paper: near-close market orders)" };
   const ACCT_LABELS = { taxable: "Taxable (brokerage)", taxAdvantaged: "Tax-advantaged (IRA/401k)" };
 
   const GROUPS = [
@@ -224,7 +224,7 @@
     const cadence = p.rebalance === "signal"
       ? `Evaluated <b>daily</b>; trades only when the target allocation drifts more than <b>${p.rebalanceBand}%</b>`
       : `Rebalanced <b>${p.rebalance}</b>`;
-    const timing = p.executeTiming === "sameClose" ? "executed at the same day's close (idealized: ignores the overnight gap)" : "executed at the next session's open (overnight gap included, like the live account)";
+    const timing = p.executeTiming === "sameClose" ? "executed the same day ~15 min before the close (the backtest fills at the closing price; the live paper account fills ~15 min earlier)" : "executed at the next session's open (overnight gap included, like the live account)";
     const taxLine = p.accountType === "taxable"
       ? `<b>Taxable account:</b> short-term gains taxed at <b>${p.stRate}%</b>, long-term at <b>${p.ltRate}%</b>, income at <b>${p.incomeRate}%</b>. All performance below is <b>after-tax</b>.`
       : `<b>Tax-advantaged account</b> (IRA/401k) — no taxes modeled.`;
@@ -649,7 +649,7 @@
       ["Backtest window", p.startDate + " to " + p.endDate],
       ["Starting capital", "$" + (+p.initialCapital).toLocaleString()],
       ["Engine / anchor", p.enginePct + "% TQQQ-SQQQ / " + (100 - p.enginePct) + "% " + ALABEL(p.anchorKey) + " (yield " + p.anchorYield + "%)"],
-      ["Rebalance", p.rebalance + ", " + (p.executeTiming === "sameClose" ? "same-day close (idealized)" : "next session's open") + (p.rebalance === "signal" ? ", band " + p.rebalanceBand + "%" : "")],
+      ["Rebalance", p.rebalance + ", " + (p.executeTiming === "sameClose" ? "same day, ~15 min before close" : "next session's open") + (p.rebalance === "signal" ? ", band " + p.rebalanceBand + "%" : "")],
       ["Trend / vol / RSI", "SMA " + p.smaWindow + "d; vol>" + p.volThresh + "% (win " + p.volWindow + "); RSI(" + p.rsiWindow + ") OB " + p.rsiOverheat + "/OS " + p.rsiOversold],
       ["Hedge weights", "trend " + p.wTrend + ", vol " + p.wVol + ", OB " + p.wRsiHot + ", OS " + p.wRsiCold],
       ["Whipsaw filter", p.whipsaw ? "ON (" + p.whipsawDetector + "; ADX<" + p.adxThresh + ", ER<" + p.erThresh + ")" : "off"],
@@ -880,7 +880,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   }
   function renderPaperPanel() {
     $("paperHost").innerHTML =
-      "<div class='callout'>Executes the strategy's current target allocation on an <b>Alpaca paper</b> account via your own Cloudflare Worker (your keys stay in the worker, never in this page). See <code>paper-worker/README.md</code> to deploy it. Live trading runs on the <b>hosted site</b>; this in-app preview can't reach external services. The Worker also <b>auto-rebalances</b> the active strategy every weekday before the open (fills at the open).</div>" +
+      "<div class='callout'>Executes the strategy's current target allocation on an <b>Alpaca paper</b> account via your own Cloudflare Worker (your keys stay in the worker, never in this page). See <code>paper-worker/README.md</code> to deploy it. Live trading runs on the <b>hosted site</b>; this in-app preview can't reach external services. The Worker also <b>auto-rebalances</b> the active strategy every weekday: before the open for &ldquo;next session's open&rdquo; strategies, or ~15 minutes before the close for &ldquo;same day&rdquo; strategies.</div>" +
       "<div class='ctl'><label>Worker URL</label><input id='paperUrl' placeholder='https://your-worker.workers.dev' style='width:230px'></div>" +
       "<div class='ctl'><label>Access token <span class='hint'>(optional)</span></label><input id='paperToken' placeholder='if set on the worker' style='width:230px'></div>" +
       "<div class='ctl'><label>Active strategy <span class='hint'>(paper &amp; auto-rebalance)</span></label><select id='paperActiveSel' style='width:230px'></select></div>" +
@@ -901,16 +901,20 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   }
   // Scheduled rebalancing runs in the Worker (Cloudflare cron, weekdays before the open). Show its log.
   const RUN_LABEL = { "traded": "Traded", "skipped-band": "No trade (within band)", "skipped-cadence": "No trade (not a rebalance day)",
-    "error": "ERROR", "dry-run": "Preview", "not-a-trading-day": "Market closed today", "already-ran": "Already ran today" };
+    "error": "ERROR", "dry-run": "Preview", "not-a-trading-day": "Market closed today", "already-ran": "Already ran today",
+    "outside-window": "Waiting for the near-close window", "same-day-strategy": "Same-day strategy (trades near the close)", "not-same-day-strategy": "Not a same-day strategy" };
+  const activeTiming = () => (workerActive && workerActive.params && workerActive.params.executeTiming === "sameClose")
+    ? "same-day strategy: trades ~15 min before the close (market orders fill immediately)"
+    : "weekdays before the open (signal from the prior close, fills at the open)";
   const fmtTargets = t => (t || []).map(x => x.symbol + " " + Math.round(x.weight * 100) + "%").join(", ");
   async function paperRuns() {
     const host = $("paperRuns"); if (!host) return;
     try {
       const runs = ((await paperFetch("/runs")).runs || []).slice(0, 8);
-      if (!runs.length) { host.innerHTML = "<div class='legend-note'>Automated rebalancing (Cloudflare scheduler): no runs logged yet. It runs weekdays at 9:00 AM EDT / 8:00 AM EST and orders fill at the open.</div>"; return; }
+      if (!runs.length) { host.innerHTML = "<div class='legend-note'>Automated rebalancing (Cloudflare scheduler): no runs logged yet. Active strategy timing: " + activeTiming() + ".</div>"; return; }
       const rows = runs.map(r => "<tr><td style='text-align:left'>" + r.session + "</td><td style='text-align:left;font-weight:600;color:" + (r.status === "error" ? "var(--red)" : r.status === "traded" ? "var(--green)" : "var(--muted)") + "'>" + (RUN_LABEL[r.status] || r.status) + "</td><td style='text-align:left'>" + (r.strategy || "") + "</td><td style='text-align:left'>" + fmtTargets(r.targets) + "</td><td style='text-align:left'>" +
         (r.error ? "<span style='color:var(--red)'>" + r.error + "</span>" : (r.results && r.results.length ? r.results.map(x => x.symbol + " " + (x.side || x.action || "") + (x.notional ? " " + money(x.notional) : "") + (x.ok ? "" : " (failed)")).join("; ") : (r.drift != null ? "drift " + (Math.round(r.drift * 1000) / 10) + "%" : ""))) + "</td></tr>").join("");
-      host.innerHTML = "<div class='legend-note' style='margin-bottom:4px'><b>Automated runs</b> &mdash; Cloudflare scheduler, weekdays before the open (signal from the prior close, fills at the open).</div>" +
+      host.innerHTML = "<div class='legend-note' style='margin-bottom:4px'><b>Automated runs</b> &mdash; Cloudflare scheduler; active strategy timing: " + activeTiming() + ".</div>" +
         "<div class='scroll-x'><table class='cmp'><thead><tr><th style='text-align:left'>Session</th><th style='text-align:left'>Outcome</th><th style='text-align:left'>Strategy</th><th style='text-align:left'>Target</th><th style='text-align:left'>Orders / detail</th></tr></thead><tbody>" + rows + "</tbody></table></div>";
     } catch (e) { host.innerHTML = "<div class='legend-note'>Automation log unavailable (" + e.message + "). Deploy the updated Worker (<code>npx wrangler deploy</code>) to enable the Cloudflare scheduler.</div>"; }
   }

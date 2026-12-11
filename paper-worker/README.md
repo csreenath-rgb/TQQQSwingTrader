@@ -33,10 +33,11 @@ Market orders fill during market hours; outside hours Alpaca rejects them (the d
 
 ## Scheduled auto-rebalance (Cloudflare Cron Triggers)
 
-The Worker rebalances your paper account itself every weekday before the open (`[triggers]` in
-`wrangler.toml`: 13:00 UTC, retry 13:15 UTC). It uses the strategy you mark **Active** in the dashboard,
-the same signal code as the backtest (`../src/engine.js`), trades only on market days, never on stale data,
-at most once per session, and orders fill at the 9:30 ET open. Deploy (no global install needed):
+The Worker rebalances your paper account itself every weekday, following the **Active** strategy's execution
+timing: *next session's open* strategies trade pre-market (13:00 UTC, retry 13:15; fills at the 9:30 ET open);
+*same day* strategies trade ~15 minutes before the close using the live price (market orders fill immediately;
+DST and half-days handled via Alpaca's clock). Same signal code as the backtest (`../src/engine.js`), market
+days only, never on stale data, at most once per session. Deploy (no global install needed):
 
 ```
 cd paper-worker
