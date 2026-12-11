@@ -184,7 +184,7 @@
     function sellAsset(a, amt) {
       if (hold[a] <= 1e-12) { hold[a] = 0; return; }
       const f = Math.min(1, amt / hold[a]); const sb = basis[a] * f; const gain = amt - sb;
-      if (age[a] < 365) yrST += gain; else yrLT += gain;
+      if (age[a] < 252) yrST += gain; else yrLT += gain;   // age is in trading days: 252 ≈ 1 calendar year
       basis[a] -= sb; hold[a] -= amt; if (hold[a] < 1e-9) hold[a] = 0;
     }
     function rebalanceTo(t, di) {
@@ -207,10 +207,19 @@
       if (signalMode && drift <= band) return;
       rebalanceTo(t, i);
     }
-    function grow(i) {
-      hold.tqqq *= data.tqqq[i] / data.tqqq[i - 1];
-      hold.sqqq *= data.sqqq[i] / data.sqqq[i - 1];
-      hold.tlt  *= data.tlt[i]  / data.tlt[i - 1];
+    // Next-open fills: when opening prices exist, the position held overnight earns close(i-1)->open(i),
+    // the rebalance happens at the open, and the new weights earn open(i)->close(i) -- like the live account.
+    const hasOpen = !!(data.tqqq_open && data.sqqq_open && data.tlt_open && data.tqqq_open.length === N);
+    function overnight(i) {
+      hold.tqqq *= data.tqqq_open[i] / data.tqqq[i - 1];
+      hold.sqqq *= data.sqqq_open[i] / data.sqqq[i - 1];
+      hold.tlt  *= data.tlt_open[i]  / data.tlt[i - 1];
+      V = hold.tqqq + hold.sqqq + hold.jepq + hold.tlt;
+    }
+    function grow(i, fromOpen) {
+      hold.tqqq *= data.tqqq[i] / (fromOpen ? data.tqqq_open[i] : data.tqqq[i - 1]);
+      hold.sqqq *= data.sqqq[i] / (fromOpen ? data.sqqq_open[i] : data.sqqq[i - 1]);
+      hold.tlt  *= data.tlt[i]  / (fromOpen ? data.tlt_open[i]  : data.tlt[i - 1]);
       for (const a of ASSETS) age[a] += 1;
       const totR = anchorSeries[i] / anchorSeries[i - 1] - 1;
       if (p.jepqRouteIncome) {
@@ -240,6 +249,7 @@
 
     for (let i = i0 + 1; i <= i1; i++) {
       if (sameClose) { grow(i); maybeRebalance(i, i); }
+      else if (hasOpen) { overnight(i); maybeRebalance(i, i - 1); grow(i, true); }
       else { maybeRebalance(i, i - 1); grow(i); }
       const y = yearOf(data.dates[i]);
       const nextY = (i + 1 <= i1) ? yearOf(data.dates[i + 1]) : null;

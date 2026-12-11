@@ -49,6 +49,18 @@ and trades on Alpaca **paper** money.
   (`engine.js: buyHoldAfterTax(eq, dates, p)`). Final value / CAGR unchanged; "Total taxes paid" = the single
   terminal sale. Display/metrics only — no live-trading impact.
 
+- Execution model (Dec 2026): `executeTiming: "nextOpen"` now fills at the **next session's open** using
+  `tqqq_open` / `sqqq_open` / `tlt_open` (stored as adjusted close × same-day open/close; the anchor sleeve still
+  uses close-to-close). Earlier versions filled at the signal day's close, which gave every trade the overnight
+  gap for free and overstated returns badly (active strategy since Jun-2026: +24.6% simulated vs −16% next-open
+  vs −5.8% actual). Tax holding period fixed to 252 trading days (= 1 calendar year).
+- Live scheduling reality: GitHub runs the scheduled workflows 10–13 h late (cron 19:50 UTC → orders submitted
+  ~08:00–09:00 UTC next day, filled at the open) and occasionally skips days, so live trades can land a day
+  later than the model. The Paper panel overlays actual equity vs the active strategy simulated with next-open
+  fills from the same start equity; gaps between the two lines are scheduling/execution effects.
+- Source of truth for the active strategy is the Worker (`/config` → activeStrategy): the dashboard opens on it
+  (unless a "Default on open" is chosen) and the manual Rebalance button follows it.
+
 ## Backtest ↔ live parity guarantee
 Two implementations are kept identical: `engine.js` (backtest) and `check_signal.py` (live).
 `test/test_parity.js` (in `npm test` and CI) drives BOTH with identical inputs — 16 target-logic cases

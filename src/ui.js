@@ -59,7 +59,7 @@
     qyld: "QYLD — Nasdaq covered call", schd: "SCHD — dividend growth", bil: "BIL — 1-3mo T-bills (cash)", adx: "ADX — Adams Diversified Equity" };
   const DET_LABELS = { both: "ADX & ER (both, selective)", either: "ADX or ER (either)", adx: "ADX only", er: "Efficiency Ratio only" };
   const REBAL_LABELS = { weekly: "Weekly (Fri→Mon)", monthly: "Monthly", daily: "Daily", signal: "Signal-driven (daily eval, trade on drift)" };
-  const TIMING_LABELS = { nextOpen: "Next day's open", sameClose: "Same day, ~15m before close" };
+  const TIMING_LABELS = { nextOpen: "Next session's open (realistic — how the live paper account fills)", sameClose: "Same day's close (idealized — no overnight gap)" };
   const ACCT_LABELS = { taxable: "Taxable (brokerage)", taxAdvantaged: "Tax-advantaged (IRA/401k)" };
 
   const GROUPS = [
@@ -224,7 +224,7 @@
     const cadence = p.rebalance === "signal"
       ? `Evaluated <b>daily</b>; trades only when the target allocation drifts more than <b>${p.rebalanceBand}%</b>`
       : `Rebalanced <b>${p.rebalance}</b>`;
-    const timing = p.executeTiming === "sameClose" ? "executed same day (~15m before close)" : "executed at the next open";
+    const timing = p.executeTiming === "sameClose" ? "executed at the same day's close (idealized: ignores the overnight gap)" : "executed at the next session's open (overnight gap included, like the live account)";
     const taxLine = p.accountType === "taxable"
       ? `<b>Taxable account:</b> short-term gains taxed at <b>${p.stRate}%</b>, long-term at <b>${p.ltRate}%</b>, income at <b>${p.incomeRate}%</b>. All performance below is <b>after-tax</b>.`
       : `<b>Tax-advantaged account</b> (IRA/401k) — no taxes modeled.`;
@@ -649,7 +649,7 @@
       ["Backtest window", p.startDate + " to " + p.endDate],
       ["Starting capital", "$" + (+p.initialCapital).toLocaleString()],
       ["Engine / anchor", p.enginePct + "% TQQQ-SQQQ / " + (100 - p.enginePct) + "% " + ALABEL(p.anchorKey) + " (yield " + p.anchorYield + "%)"],
-      ["Rebalance", p.rebalance + ", " + (p.executeTiming === "sameClose" ? "~15m before close" : "next open") + (p.rebalance === "signal" ? ", band " + p.rebalanceBand + "%" : "")],
+      ["Rebalance", p.rebalance + ", " + (p.executeTiming === "sameClose" ? "same-day close (idealized)" : "next session's open") + (p.rebalance === "signal" ? ", band " + p.rebalanceBand + "%" : "")],
       ["Trend / vol / RSI", "SMA " + p.smaWindow + "d; vol>" + p.volThresh + "% (win " + p.volWindow + "); RSI(" + p.rsiWindow + ") OB " + p.rsiOverheat + "/OS " + p.rsiOversold],
       ["Hedge weights", "trend " + p.wTrend + ", vol " + p.wVol + ", OB " + p.wRsiHot + ", OS " + p.wRsiCold],
       ["Whipsaw filter", p.whipsaw ? "ON (" + p.whipsawDetector + "; ADX<" + p.adxThresh + ", ER<" + p.erThresh + ")" : "off"],
@@ -760,7 +760,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     try { await paperFetch("/config", { method: "POST", body: JSON.stringify({ alertStrategies: chosen }) }); if (st) { st.innerHTML = "Saved " + chosen.length + " strategy(ies) to your Worker — alerts use these automatically."; st.style.color = "var(--green)"; } }
     catch (e) { if (st) { st.innerHTML = "Couldn't save to Worker: " + e.message + " — use Export below as a fallback."; st.style.color = "var(--red)"; } }
   }
-  let paperCfg = { url: "", token: "" }, paperChart = null;
+  let paperCfg = { url: "", token: "" }, paperChart = null, workerActive = null;   // workerActive: the Worker's active strategy (source of truth)
   function loadPaperCfg() { try { const c = JSON.parse(localStorage.getItem("lrs_paper")); if (c) paperCfg = c; } catch (e) {} }
   function savePaperCfg() { try { localStorage.setItem("lrs_paper", JSON.stringify(paperCfg)); } catch (e) {} }
   function targetsForParams(p) {
@@ -771,13 +771,17 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   function currentTargets() { return lastRun ? targetsForParams(readParams()) : []; }
   function paperActiveParams() {
     const id = paperCfg.activeId;
-    if (id && id !== "__current") { const v = versions.find(x => x.id === id); if (v) return { name: v.name, params: { ...DEFAULTS, ...v.params } }; }
+    const latest = D.dates[D.dates.length - 1];
+    if (id && id !== "__current" && id !== "__worker") { const v = versions.find(x => x.id === id); if (v) return { name: v.name, params: { ...DEFAULTS, ...v.params, endDate: latest } }; }
+    // Not chosen on this device (or the Worker option picked): follow the Worker's active strategy, so the manual
+    // button, the overlay and the scheduled rebalance all use the same strategy.
+    if ((!id || id === "__worker") && workerActive) return { name: workerActive.name, params: { ...DEFAULTS, ...workerActive.params, endDate: latest } };
     return { name: "Current controls", params: readParams() };
   }
   async function pushActiveStrategy() {
     const a = paperActiveParams();
     if (!paperCfg.url) { setPaperStatus("Active strategy set locally: " + a.name + ". Connect the Worker to auto-apply to scheduled rebalancing.", false); return; }
-    try { await paperFetch("/config", { method: "POST", body: JSON.stringify({ activeStrategy: { name: a.name, params: a.params } }) }); setPaperStatus("Active strategy saved to Worker: " + a.name + " — used by the manual button and the scheduled rebalance."); }
+    try { await paperFetch("/config", { method: "POST", body: JSON.stringify({ activeStrategy: { name: a.name, params: a.params } }) }); workerActive = { name: a.name, params: a.params }; setPaperStatus("Active strategy saved to Worker: " + a.name + " — used by the manual button and the scheduled rebalance."); }
     catch (e) { setPaperStatus("Set locally; couldn't reach Worker: " + e.message, true); }
   }
   async function paperFetch(path, opts) {
@@ -849,10 +853,29 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
             : "<div class='legend-note' style='margin-top:8px'>No open positions yet &mdash; click Rebalance to deploy the current target allocation.</div>") +
       "<div class='chart-wrap short' style='height:200px;margin-top:10px'><canvas id='paperChart'></canvas></div>";
     if (d.history && d.history.equity && d.history.equity.length > 1) {
-      const labels = d.history.timestamp.map(t => new Date(t * 1000).toISOString().slice(0, 10));
+      // Alpaca stamps each daily point at midnight US Eastern; convert in that zone so the label is the trading day.
+      const labels = d.history.timestamp.map(t => new Date(t * 1000).toLocaleDateString("en-CA", { timeZone: "America/New_York" }));
+      const eq = d.history.equity;
+      const datasets = [{ label: "Actual paper equity", data: eq, borderColor: cssVar("--ink"), borderWidth: 1.8, pointRadius: 0, tension: 0, fill: false }];
+      // Overlay: the active strategy simulated over the same days, from the same starting equity, pretax, no costs,
+      // next-open fills -- i.e. what the account "should" have done. Divergence = execution/timing/scheduling effects.
+      let note = "";
+      const i0 = eq.findIndex(v => v > 0), start = labels[i0], end = D.dates[D.dates.length - 1];
+      if (i0 >= 0 && start && start >= D.dates[0] && start < end) {
+        const a = paperActiveParams();
+        const bt = E.runBacktest(D, { ...a.params, startDate: start, endDate: end, initialCapital: eq[i0], accountType: "taxAdvantaged", tradingCostBps: 0, executeTiming: "nextOpen" });
+        if (!bt.error) {
+          const byDate = {}; bt.dates.forEach((x, k) => byDate[x] = bt.equity[k]);
+          const sim = labels.map(x => byDate[x] != null ? byDate[x] : null);
+          datasets.push({ label: "Simulated: " + a.name, data: sim, borderColor: "#6366f1", borderDash: [5, 4], borderWidth: 1.6, pointRadius: 0, tension: 0, fill: false, spanGaps: true });
+          const lastA = [...eq].reverse().find(v => v > 0), lastS = [...sim].reverse().find(v => v != null);
+          if (lastA && lastS) note = "Since " + start + ": actual " + pct(lastA / eq[i0] - 1) + " vs simulated " + pct(lastS / eq[i0] - 1) + " (" + a.name + ", pretax, no costs, next-open fills).";
+        }
+      }
       if (paperChart) paperChart.destroy();
-      paperChart = new Chart($("paperChart"), { type: "line", data: { labels, datasets: [{ label: "Paper equity", data: d.history.equity, borderColor: cssVar("--ink"), borderWidth: 1.8, pointRadius: 0, tension: 0, fill: false }] },
-        options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend: { display: false } }, scales: { x: { ticks: { maxTicksLimit: 8, color: cssVar("--tick"), font: { size: 10 } }, grid: { display: false } }, y: { ticks: { callback: v => moneyShort(v), color: cssVar("--tick"), font: { size: 10 } }, grid: { color: cssVar("--grid") } } } } });
+      paperChart = new Chart($("paperChart"), { type: "line", data: { labels, datasets },
+        options: { responsive: true, maintainAspectRatio: false, animation: false, interaction: { mode: "index", intersect: false }, plugins: { legend: { display: datasets.length > 1, position: "bottom", labels: { boxWidth: 12, font: { size: 10 }, color: cssVar("--ink") } }, tooltip: { callbacks: { label: c => c.dataset.label + ": " + (c.parsed.y == null ? "" : money(c.parsed.y)) } } }, scales: { x: { ticks: { maxTicksLimit: 8, color: cssVar("--tick"), font: { size: 10 } }, grid: { display: false } }, y: { ticks: { callback: v => moneyShort(v), color: cssVar("--tick"), font: { size: 10 } }, grid: { color: cssVar("--grid") } } } } });
+      if (note) host.insertAdjacentHTML("beforeend", "<div class='legend-note' style='margin-top:6px'>" + note + "</div>");
     }
   }
   function renderPaperPanel() {
@@ -865,10 +888,34 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
       "<div class='nl-status' id='paperStatus'></div><div id='paperResult'></div><div id='paperHistory'></div><div id='paperAccount' style='margin-top:10px'></div>";
     $("paperUrl").value = paperCfg.url || ""; $("paperToken").value = paperCfg.token || "";
     const pas = $("paperActiveSel");
-    if (pas) { pas.innerHTML = cfgVerOptions(); pas.value = paperCfg.activeId || "__current"; pas.onchange = () => { paperCfg.activeId = pas.value; savePaperCfg(); pushActiveStrategy(); }; }
+    if (pas) { renderPaperActiveSel(); pas.onchange = () => { paperCfg.activeId = pas.value; savePaperCfg(); if (pas.value !== "__worker") pushActiveStrategy(); else setPaperStatus("Following the Worker's active strategy: " + (workerActive ? workerActive.name : "—")); }; }
     $("btnPaperConnect").onclick = () => { paperCfg.url = $("paperUrl").value.trim(); paperCfg.token = $("paperToken").value.trim(); savePaperCfg(); paperConnect(); };
     $("btnPaperExec").onclick = paperExecute;
     $("btnPaperHistory").onclick = paperHistory;
+  }
+
+  function renderPaperActiveSel() {
+    const pas = $("paperActiveSel"); if (!pas) return;
+    const w = workerActive ? `<option value="__worker">Worker's active: ${workerActive.name}</option>` : "";
+    pas.innerHTML = w + cfgVerOptions();
+    pas.value = paperCfg.activeId || (workerActive ? "__worker" : "__current");
+  }
+  // On load: read the Worker's active strategy; open the dashboard on it (unless a "Default on open" was chosen
+  // in this browser), then connect the paper panel so the actual-vs-simulated overlay is visible immediately.
+  async function paperBootstrap() {
+    if (!paperCfg.url) return;
+    try {
+      const conf = await paperFetch("/config");
+      workerActive = (conf.activeStrategy && conf.activeStrategy.params) ? conf.activeStrategy : null;
+      renderPaperActiveSel();
+      let dv = null; try { dv = localStorage.getItem("lrs_default_version"); } catch (e) {}
+      if (workerActive && !dv) {
+        params = { ...DEFAULTS, ...structuredClone(workerActive.params), endDate: D.dates[D.dates.length - 1] };
+        prevAnchor = params.anchorKey; buildControls(); updateSummary(); run();
+        setNL("Opened on your active paper strategy “" + workerActive.name + "” (from your Worker). Choose a “Default on open” to override.");
+      }
+    } catch (e) { /* Worker unreachable: keep the local view */ }
+    paperConnect();
   }
 
   function init() {
@@ -893,6 +940,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     $("logScale").addEventListener("change", () => renderChart(currentChartType));
     document.querySelectorAll("#chartTabs .tab").forEach(t => t.onclick = () => renderChart(t.dataset.chart));
     run();
+    paperBootstrap();
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init); else init();
 })();

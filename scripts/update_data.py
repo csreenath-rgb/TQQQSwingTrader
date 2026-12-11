@@ -24,13 +24,13 @@ def yahoo(ticker, ohlc=False, days=DAYS):
     def m(a): return {dt.datetime.utcfromtimestamp(t).strftime("%Y-%m-%d"): a[i]
                       for i, t in enumerate(ts) if i < len(a) and a[i] is not None}
     out = {"adj": m(adj)}
-    if ohlc: out["high"] = m(q["high"]); out["low"] = m(q["low"]); out["close"] = m(q["close"])
+    if ohlc: out["high"] = m(q["high"]); out["low"] = m(q["low"]); out["close"] = m(q["close"]); out["open"] = m(q["open"])
     return out
 
 def main():
     d = json.load(open(DATA)); last = d["dates"][-1]
     T = yahoo("TQQQ", ohlc=True); V = yahoo("^VIX")
-    SQ = yahoo("SQQQ"); TL = yahoo("TLT"); QQ = yahoo("QQQ")
+    SQ = yahoo("SQQQ", ohlc=True); TL = yahoo("TLT", ohlc=True); QQ = yahoo("QQQ")
     anc = {"jepq": "JEPQ", "jepi": "JEPI", "qyld": "QYLD", "schd": "SCHD", "bil": "BIL", "adx": "ADX"}
     ANC = {k: yahoo(t)["adj"] for k, t in anc.items()}
     new = sorted(x for x in T["adj"] if x > last and x in V["adj"] and x in T["high"])
@@ -46,11 +46,18 @@ def main():
     push(d["sqqq"], SQ["adj"]); push(d["tlt"], TL["adj"]); push(d["qqq"], QQ["adj"]); push(d["vix"], V["adj"])
     for k in anc: push(d["anchors"][k], ANC[k])
     push(d["jepq"], ANC["jepq"])  # top-level jepq mirrors anchors.jepq
+    # Opening prices (for next-open fills in the backtest): stored on the dataset's own adjusted basis as
+    # adjusted close x same-day (open / close), so they can never drift from the close series' dividend basis.
+    for key, ser, src in (("tqqq_open", "tqqq", T), ("sqqq_open", "sqqq", SQ), ("tlt_open", "tlt", TL)):
+        if key not in d: continue
+        for k, x in enumerate(new):
+            base = d[ser][len(d[ser]) - len(new) + k]; o = src["open"].get(x); c = src["close"].get(x)
+            d[key].append(round(base * (o / c), 4) if (o and c) else base)
     d["dates"].extend(new)
     d["meta"]["end"] = d["dates"][-1]; d["meta"]["n"] = len(d["dates"]); d["meta"]["fetched"] = dt.date.today().isoformat()
     L = len(d["dates"])
-    for k in ("tqqq", "sqqq", "jepq", "tlt", "qqq", "vix", "tqqq_high", "tqqq_low", "tqqq_close"):
-        assert len(d[k]) == L, (k, len(d[k]), L)
+    for k in ("tqqq", "sqqq", "jepq", "tlt", "qqq", "vix", "tqqq_high", "tqqq_low", "tqqq_close", "tqqq_open", "sqqq_open", "tlt_open"):
+        if k in d: assert len(d[k]) == L, (k, len(d[k]), L)
     for k in d["anchors"]:
         assert len(d["anchors"][k]) == L, ("anchor " + k, len(d["anchors"][k]), L)
     json.dump(d, open(DATA, "w"), separators=(",", ":"))

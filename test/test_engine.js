@@ -63,6 +63,17 @@ ok("signal mode trades less than daily", sigRun.stats.rebalCount<dailyN);
 const sigTQ=E.runBacktest(DATA,{...base,enginePct:100,tradingCostBps:0,jepqRouteIncome:false,lookup:[{h:0,f:0},{h:1,f:0}],rebalance:"signal"});
 ok("100%TQQQ signal mode == B&H", relerr(sigTQ.equity.at(-1),bh.at(-1)===undefined?E.buyHold(DATA.tqqq,DATA.dates,sigTQ.dates,1e5).at(-1):E.buyHold(DATA.tqqq,DATA.dates,sigTQ.dates,1e5).at(-1))<1e-9);
 
+// next-open fills (needs opening prices in the data): overnight gap is paid on rebalance days
+if (DATA.tqqq_open) {
+  const sigBase = {...base, rebalance:"signal", rebalanceBand:5, accountType:"taxAdvantaged"};
+  const withOpen = E.runBacktest(DATA, sigBase);
+  const noOpen = E.runBacktest({...DATA, tqqq_open:undefined, sqqq_open:undefined, tlt_open:undefined}, sigBase);
+  ok("next-open: opening prices change results when trades happen", Math.abs(withOpen.equity.at(-1)/noOpen.equity.at(-1)-1) > 1e-6);
+  ok("next-open: opens aligned to dates", DATA.tqqq_open.length===DATA.dates.length && DATA.sqqq_open.length===DATA.dates.length && DATA.tlt_open.length===DATA.dates.length);
+  const nt = E.runBacktest(DATA,{...base, enginePct:100, lookup:[{h:0,f:0},{h:1,f:0}], safetySwitch:false, rebalance:"weekly"});
+  ok("next-open: 100%TQQQ (no real trades) still == B&H", relerr(nt.equity.at(-1), E.buyHold(DATA.tqqq,DATA.dates,nt.dates,1e5).at(-1))<1e-6);
+}
+
 // sameClose timing: 100%TQQQ still == B&H
 const scTQ=E.runBacktest(DATA,{...base,enginePct:100,tradingCostBps:0,jepqRouteIncome:false,lookup:[{h:0,f:0},{h:1,f:0}],executeTiming:"sameClose"});
 ok("100%TQQQ sameClose == B&H", relerr(scTQ.equity.at(-1),E.buyHold(DATA.tqqq,DATA.dates,scTQ.dates,1e5).at(-1))<1e-9);

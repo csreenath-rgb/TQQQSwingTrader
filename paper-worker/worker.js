@@ -40,7 +40,7 @@ export default {
         const acct = await alpaca(env, "/v2/account");
         let positions = []; try { positions = await alpaca(env, "/v2/positions"); } catch (e) {}
         let history = null;
-        try { const h = await alpaca(env, "/v2/account/portfolio/history?period=1M&timeframe=1D"); history = { timestamp: h.timestamp, equity: h.equity }; } catch (e) { history = { error: String(e.message || e) }; }
+        try { const h = await alpaca(env, "/v2/account/portfolio/history?period=1A&timeframe=1D"); history = { timestamp: h.timestamp, equity: h.equity }; } catch (e) { history = { error: String(e.message || e) }; }
         return json({ equity: +acct.equity, last_equity: +acct.last_equity, cash: +acct.cash, buying_power: +acct.buying_power, status: acct.status,
           positions: positions.map(p => ({ symbol: p.symbol, qty: +p.qty, market_value: +p.market_value, avg_entry: +p.avg_entry_price, price: +p.current_price, unrealized_pl: +p.unrealized_pl, unrealized_plpc: +p.unrealized_plpc })), history }, 200, o);
       }
