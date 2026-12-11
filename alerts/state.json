@@ -1,7 +1,7 @@
 {
   "strategies": {
     "AfterTax85TQQQ83Rebalance": {
-      "asof": "2026-12-09",
+      "asof": "2026-12-10",
       "state": "Full Crash",
       "score": 0.7,
       "target": {
@@ -10,11 +10,11 @@
         "jepq": 0.15,
         "tlt": 0.0
       },
-      "breakdown": "trend BELOW 50d SMA \u00b7 vol 115% \u00b7 RSI 43 \u00b7 ADX 30 \u00b7 ER 0.15 \u00b7 VIX 21",
-      "updated": "2026-12-10T09:00:11.961603Z"
+      "breakdown": "trend BELOW 50d SMA \u00b7 vol 115% \u00b7 RSI 38 \u00b7 ADX 30 \u00b7 ER 0.04 \u00b7 VIX 26",
+      "updated": "2026-12-11T09:52:27.032278Z"
     },
     "85TQQQ10Rebalance": {
-      "asof": "2026-12-09",
+      "asof": "2026-12-10",
       "state": "Full Crash",
       "score": 0.7,
       "target": {
@@ -23,8 +23,8 @@
         "jepq": 0.15,
         "tlt": 0.0
       },
-      "breakdown": "trend BELOW 50d SMA \u00b7 vol 115% \u00b7 RSI 43 \u00b7 ADX 30 \u00b7 ER 0.15 \u00b7 VIX 21",
-      "updated": "2026-12-10T09:00:11.981687Z"
+      "breakdown": "trend BELOW 50d SMA \u00b7 vol 115% \u00b7 RSI 38 \u00b7 ADX 30 \u00b7 ER 0.04 \u00b7 VIX 26",
+      "updated": "2026-12-11T09:52:27.051685Z"
     }
   },
   "alertConfigSig": "3a009fb8d88d0394b568e701a5d8af98"
