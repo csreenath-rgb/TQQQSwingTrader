@@ -10,8 +10,9 @@ import os, sys, json, time, urllib.request
 import datetime as dt
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("DATA_FILE") or os.path.join(HERE, "..", "data", "strategy_data.json")
+DAYS = int(os.environ.get("REFRESH_DAYS") or "160")  # fetch window in days; raise it for a one-time gap catch-up
 
-def yahoo(ticker, ohlc=False, days=160):
+def yahoo(ticker, ohlc=False, days=DAYS):
     now = int(time.time())
     url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
            f"?period1={now-days*86400}&period2={now}&interval=1d&events=div")

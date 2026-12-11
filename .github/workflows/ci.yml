@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url || steps.deploy_retry.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -51,6 +51,14 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deploy
         if: github.event_name != 'pull_request'
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+      - name: Wait before deploy retry (transient Pages/artifact API hiccup)
+        if: github.event_name != 'pull_request' && steps.deploy.outcome == 'failure'
+        run: sleep 45
+      - name: Deploy to GitHub Pages (retry)
+        id: deploy_retry
+        if: github.event_name != 'pull_request' && steps.deploy.outcome == 'failure'
         uses: actions/deploy-pages@v4
       - name: Email admin on failure
         if: failure()
