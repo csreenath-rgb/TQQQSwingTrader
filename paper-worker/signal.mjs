@@ -35,11 +35,26 @@ export function parseYahoo(j) {
   return out;
 }
 
-// Completed sessions only (strictly before `today`), aligned across TQQQ OHLC and VIX.
+// Sessions strictly before `today`, keyed by TQQQ's adjusted close. Yahoo occasionally returns a bar with a
+// missing field (this skipped the 2026-12-23 trade): a missing high/low/close is filled from the close / adjusted
+// close, and a missing VIX carries the previous value forward. `filled` counts repairs; `lastVixFilled` lets the
+// caller refuse to act when the LATEST VIX is a carried-forward value.
 export function buildSeries(T, V, today) {
-  const dates = Object.keys(T.adj).filter(d => d < today && V.adj[d] != null && T.high[d] != null && T.low[d] != null && T.close[d] != null).sort();
-  return { dates, tqqq: dates.map(d => T.adj[d]), tqqq_high: dates.map(d => T.high[d]), tqqq_low: dates.map(d => T.low[d]),
-           tqqq_close: dates.map(d => T.close[d]), vix: dates.map(d => V.adj[d]) };
+  const all = Object.keys(T.adj).filter(d => d < today && T.adj[d] != null).sort();
+  const out = { dates: [], tqqq: [], tqqq_high: [], tqqq_low: [], tqqq_close: [], vix: [], filled: 0, lastVixFilled: false };
+  let ratio = null, vix = null;   // ratio = close / adjusted close from the last complete bar
+  for (const d of all) {
+    const adj = T.adj[d];
+    let close = T.close[d], fill = false;
+    if (close != null && adj) ratio = close / adj; else { close = adj * (ratio || 1); fill = true; }
+    const high = T.high[d] != null ? T.high[d] : (fill = true, close), low = T.low[d] != null ? T.low[d] : (fill = true, close);
+    let vixFilled = false;
+    if (V.adj[d] != null) vix = V.adj[d]; else if (vix != null) { vixFilled = true; fill = true; } else continue;   // no VIX yet
+    out.dates.push(d); out.tqqq.push(adj); out.tqqq_close.push(close); out.tqqq_high.push(Math.max(high, close)); out.tqqq_low.push(Math.min(low, close)); out.vix.push(vix);
+    if (fill) out.filled++;
+    out.lastVixFilled = vixFilled;
+  }
+  return out;
 }
 
 // Same shape from the dashboard dataset (data/strategy_data.json or the compact data/signal_tail.json).

@@ -62,5 +62,15 @@ const Y = { adj: { "2026-12-10": 50 }, close: { "2026-12-10": 100, "2026-12-11":
 S.patchToday(Y, { regularMarketPrice: 80, regularMarketTime: Date.parse("2026-12-10T20:59:00Z") / 1000 }, "2026-12-11", "2026-12-10");
 ok("a live price from another day is ignored", Y.close["2026-12-11"] === 95 && Y.adj["2026-12-11"] === 47.5);
 
+// ---- Yahoo bars with missing fields (2026-12-23 skipped trade) ----
+const T2 = { adj: { "2026-12-18": 50, "2026-12-21": 51, "2026-12-22": 49, "2026-12-23": 52 }, close: { "2026-12-18": 100, "2026-12-21": 102, "2026-12-22": null, "2026-12-23": 104 },
+             high: { "2026-12-18": 101, "2026-12-21": 103, "2026-12-23": 105 }, low: { "2026-12-18": 99, "2026-12-21": 101, "2026-12-23": 103 } };
+const V2 = { adj: { "2026-12-18": 20, "2026-12-21": 21, "2026-12-23": 22 } };
+const s2 = S.buildSeries(T2, V2, "2026-12-24");
+ok("a bar with missing close/high/low/VIX is repaired, not dropped", s2.dates.join() === "2026-12-18,2026-12-21,2026-12-22,2026-12-23" && s2.filled === 1);
+ok("repaired close uses the last close/adjusted ratio; VIX carried forward", s2.tqqq_close[2] === 98 && s2.tqqq_high[2] === 98 && s2.vix[2] === 21 && !s2.lastVixFilled);
+const s3 = S.buildSeries(T2, { adj: { "2026-12-18": 20, "2026-12-21": 21 } }, "2026-12-24");
+ok("a carried-forward VIX on the latest bar is flagged (caller refuses to trade)", s3.lastVixFilled === true);
+
 console.log("\n" + (fails ? fails + " FAILURES" : "ALL PAPER TESTS PASSED"));
 process.exit(fails ? 1 : 0);

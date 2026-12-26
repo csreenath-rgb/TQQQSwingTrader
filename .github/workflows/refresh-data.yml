@@ -32,19 +32,25 @@ jobs:
       - name: Sanity test (engine on refreshed data)
         run: node test/test_engine.js
       - name: Commit refreshed data
+        id: commit
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add data/strategy_data.json data/signal_tail.json
+          pushed=1
           if git diff --cached --quiet; then echo "No new data."; else
             git commit -m "Refresh market data [auto] [skip ci]"
+            # build.js rewrote the tracked index.html; that unstaged change made every `git pull --rebase` fail
+            # ("You have unstaged changes"), so data commits never landed. The deploy uses public/, so discard it.
+            git checkout -- .
             pushed=0
             for i in 1 2 3 4 5; do
               if git pull --rebase origin main && git push; then pushed=1; echo "pushed on attempt $i"; break; fi
               echo "push attempt $i failed (race with another workflow?), retrying in 5s"; sleep 5
             done
-            [ "$pushed" = 1 ] || echo "WARNING: refreshed data not pushed after 5 attempts"
+            [ "$pushed" = 1 ] || echo "::error::Refreshed data was NOT committed after 5 attempts"
           fi
+          echo "pushed=$pushed" >> "$GITHUB_OUTPUT"
       - name: Configure Pages
         uses: actions/configure-pages@v5
       - name: Upload Pages artifact
@@ -61,6 +67,9 @@ jobs:
         id: deploy_retry
         if: steps.deploy.outcome == 'failure'
         uses: actions/deploy-pages@v4
+      - name: Fail loudly if the data commit didn't land (deploy above still ran)
+        if: steps.commit.outputs.pushed == '0'
+        run: exit 1
       - name: Email admin if the refresh/deploy failed
         if: failure()
         env:

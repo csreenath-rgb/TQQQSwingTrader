@@ -24,6 +24,10 @@ GH_REPO = "csreenath-rgb/TQQQSwingTrader"
 #   "*/5 16-20" every 5 min in the afternoon — for SAME-DAY strategies only (otherwise exits immediately): trades
 #               once when Alpaca's clock says the close is 10-20 min away (handles DST and 1 PM half-days).
 #   "15,45 21"  5:15/5:45 PM EDT, 4:15/4:45 PM EST — after-close signal alerts (+retry that reports errors).
+# Persist logs (Cloudflare dashboard -> Workers & Pages -> tqqq-paper-trader -> Logs), incl. CPU-limit kills.
+[observability]
+enabled = true
+
 [triggers]
 crons = ["0,15 13 * * 1-5", "*/5 16-20 * * 1-5", "15,45 21 * * 1-5"]
 

@@ -85,6 +85,28 @@ and trades on Alpaca **paper** money.
 - Source of truth for the active strategy is the Worker (`/config` → activeStrategy): the dashboard opens on it
   (unless a "Default on open" is chosen) and the manual Rebalance button follows it.
 
+- Comparing the account with the simulation (Dec 2026 investigation): the main chart replays the *active*
+  strategy over its whole window; the account may have traded other strategies before (`activeSince` /
+  `activeHistory` in the Worker config record every switch). The Paper panel overlay therefore simulates the active
+  strategy only from the day it became active, at the account's equity that day, with the strategy's own timing,
+  pretax and cost-free, plus TQQQ/QQQ buy-and-hold from the account start. Measured Dec 11–24 (same-day strategy,
+  Worker-driven): simulated −1.24% vs actual −1.70%. Jun 17–Dec 24: execution timing dominated (same-day vs
+  next-open ≈ 35 points for both strategy variants).
+- Refresh-data commit bug (fixed Dec 2026): build.js rewrote the tracked `index.html`, so `git pull --rebase`
+  refused ("unstaged changes") and data commits never landed after June; the workflow now discards that file
+  before pulling and fails loudly if the push still doesn't land.
+- Worker hardening (Dec 2026): Yahoo bars with missing fields are repaired instead of dropped (`buildSeries`;
+  a carried-forward VIX on the latest bar still blocks trading); every cron tick logs one line; `[observability]`
+  persists Worker logs in the Cloudflare dashboard (diagnoses missed/killed runs such as 2026-12-18).
+
+- Paper-account realism (Dec 2026): Worker `/dividends` compares distributions paid (Yahoo, with price-only
+  factors 1 − dividend/prior close) with dividends credited (Alpaca account activities). If none were credited,
+  the Paper panel's simulated and TQQQ/QQQ lines use price-only returns via the engine's optional `*_px` overrides
+  (signals still use adjusted prices; main chart stays total-return). Worker `/fills` returns every fill;
+  `Engine.fifoTax` estimates tax on them (first-in first-out lots, long-term = held more than a year, yearly ST/LT
+  netting, character-preserving loss carry-forward; no wash sales, $3k offset or state tax) and the Paper panel
+  draws "Actual after-tax (estimated)" = equity − tax owed on gains realized so far, at the active strategy's rates.
+
 ## Backtest ↔ live parity guarantee
 Two implementations are kept identical: `engine.js` (backtest) and `check_signal.py` (live).
 `test/test_parity.js` (in `npm test` and CI) drives BOTH with identical inputs — 16 target-logic cases

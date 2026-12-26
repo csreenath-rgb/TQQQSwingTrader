@@ -210,18 +210,23 @@
     // Next-open fills: when opening prices exist, the position held overnight earns close(i-1)->open(i),
     // the rebalance happens at the open, and the new weights earn open(i)->close(i) -- like the live account.
     const hasOpen = !!(data.tqqq_open && data.sqqq_open && data.tlt_open && data.tqqq_open.length === N);
+    // Optional return-only overrides (`*_px`): e.g. price-only series for an account that is not credited
+    // dividends (Alpaca paper). Signals above still use the dividend-adjusted series, exactly like the live Worker.
+    const PX = { tqqq: data.tqqq_px || data.tqqq, sqqq: data.sqqq_px || data.sqqq, tlt: data.tlt_px || data.tlt };
+    const OPX = { tqqq: data.tqqq_open_px || data.tqqq_open, sqqq: data.sqqq_open_px || data.sqqq_open, tlt: data.tlt_open_px || data.tlt_open };
+    const anchorRet = data.anchor_px || anchorSeries;
     function overnight(i) {
-      hold.tqqq *= data.tqqq_open[i] / data.tqqq[i - 1];
-      hold.sqqq *= data.sqqq_open[i] / data.sqqq[i - 1];
-      hold.tlt  *= data.tlt_open[i]  / data.tlt[i - 1];
+      hold.tqqq *= OPX.tqqq[i] / PX.tqqq[i - 1];
+      hold.sqqq *= OPX.sqqq[i] / PX.sqqq[i - 1];
+      hold.tlt  *= OPX.tlt[i]  / PX.tlt[i - 1];
       V = hold.tqqq + hold.sqqq + hold.jepq + hold.tlt;
     }
     function grow(i, fromOpen) {
-      hold.tqqq *= data.tqqq[i] / (fromOpen ? data.tqqq_open[i] : data.tqqq[i - 1]);
-      hold.sqqq *= data.sqqq[i] / (fromOpen ? data.sqqq_open[i] : data.sqqq[i - 1]);
-      hold.tlt  *= data.tlt[i]  / (fromOpen ? data.tlt_open[i]  : data.tlt[i - 1]);
+      hold.tqqq *= PX.tqqq[i] / (fromOpen ? OPX.tqqq[i] : PX.tqqq[i - 1]);
+      hold.sqqq *= PX.sqqq[i] / (fromOpen ? OPX.sqqq[i] : PX.sqqq[i - 1]);
+      hold.tlt  *= PX.tlt[i]  / (fromOpen ? OPX.tlt[i]  : PX.tlt[i - 1]);
       for (const a of ASSETS) age[a] += 1;
-      const totR = anchorSeries[i] / anchorSeries[i - 1] - 1;
+      const totR = anchorRet[i] / anchorRet[i - 1] - 1;
       if (p.jepqRouteIncome) {
         const priceR = totR - dailyYield; hold.jepq *= (1 + priceR);
         const income = dailyYield * hold.jepq; yrInc += income; buyAsset("tqqq", income);
@@ -304,6 +309,54 @@
     return out;
   }
 
+  // Estimated tax on an account's REAL fills, matching sells to the oldest shares first (FIFO, the US broker
+  // default). fills: [{time, symbol, side, qty, price}]; opts: {stRate, ltRate, incomeRate} in percent and
+  // income: [{date, amount}] (credited dividends). Long-term = held more than one year. Per tax year, short- and
+  // long-term results are netted against each other and losses carry forward keeping their character (the $3,000
+  // ordinary-income offset, wash sales and state tax are not modelled). Returns per-year totals and a running
+  // "tax owed so far" series (points: [{date, cum}]) for an after-tax equity line.
+  function fifoTax(fills, opts = {}) {
+    const rS = (opts.stRate != null ? opts.stRate : 35) / 100, rL = (opts.ltRate != null ? opts.ltRate : 15) / 100, rI = (opts.incomeRate != null ? opts.incomeRate : 35) / 100;
+    const day = t => String(t).slice(0, 10), plusYear = d => (+d.slice(0, 4) + 1) + d.slice(4);
+    const lots = {}, evs = [];
+    let unmatched = 0;
+    const sorted = (fills || []).slice().sort((a, b) => String(a.time).localeCompare(String(b.time)));
+    for (const f of sorted) {
+      const d = day(f.time), q = +f.qty, px = +f.price;
+      if (!(q > 0) || !(px > 0) || !f.symbol) continue;
+      const L = lots[f.symbol] = lots[f.symbol] || [];
+      if (f.side === "buy") { L.push({ qty: q, price: px, date: d }); continue; }
+      let left = q, s = 0, l = 0;
+      while (left > 1e-9 && L.length) {
+        const lot = L[0], take = Math.min(left, lot.qty), g = (px - lot.price) * take;
+        if (d > plusYear(lot.date)) l += g; else s += g;
+        lot.qty -= take; left -= take; if (lot.qty <= 1e-9) L.shift();
+      }
+      if (left > 1e-6) unmatched += left * px;   // sold more than the recorded buys (fills before the window)
+      evs.push({ date: d, st: s, lt: l, inc: 0 });
+    }
+    for (const x of (opts.income || [])) evs.push({ date: day(x.date), st: 0, lt: 0, inc: +x.amount || 0 });
+    evs.sort((a, b) => a.date.localeCompare(b.date));
+    const taxOf = (r, cS, cL) => {
+      let s = r.st + cS, l = r.lt + cL;
+      if (s < 0 && l > 0) { l += s; s = 0; if (l < 0) { s = l; l = 0; } }
+      else if (l < 0 && s > 0) { s += l; l = 0; if (s < 0) { l = s; s = 0; } }
+      return { tax: Math.max(s, 0) * rS + Math.max(l, 0) * rL + Math.max(r.inc, 0) * rI, cS: Math.min(s, 0), cL: Math.min(l, 0) };
+    };
+    const years = {}, points = [];
+    let cS = 0, cL = 0, paid = 0, cur = null, run = null;
+    const close = () => { const t = taxOf(run, cS, cL); years[cur] = { st: run.st, lt: run.lt, income: run.inc, tax: t.tax }; paid += t.tax; cS = t.cS; cL = t.cL; };
+    for (const e of evs) {
+      const y = e.date.slice(0, 4);
+      if (y !== cur) { if (cur) close(); cur = y; run = { st: 0, lt: 0, inc: 0 }; }
+      run.st += e.st; run.lt += e.lt; run.inc += e.inc;
+      points.push({ date: e.date, cum: paid + taxOf(run, cS, cL).tax });
+    }
+    if (cur) close();
+    return { years, total: paid, points, carryForward: { st: cS, lt: cL }, unmatched,
+             openLots: Object.fromEntries(Object.entries(lots).map(([k, v]) => [k, v.reduce((a, x) => a + x.qty, 0)])) };
+  }
+
   function metrics(equity, dates, benchRet, p) {
     const n = equity.length;
     const r = new Array(n - 1);
@@ -362,7 +415,7 @@
   function seriesReturns(equity) { const r = []; for (let i = 1; i < equity.length; i++) r.push(equity[i] / equity[i - 1] - 1); return r; }
 
   const API = { mean, std, clip, percentile, dow, computeIndicators, computeADX, computeER,
-    lookupSqqqFrac, whipsawActive, targetWeights, anchorSeriesFor, runBacktest, buyHold, buyHoldAfterTax, metrics, drawdownSeries, seriesReturns };
+    lookupSqqqFrac, whipsawActive, targetWeights, anchorSeriesFor, runBacktest, buyHold, buyHoldAfterTax, fifoTax, metrics, drawdownSeries, seriesReturns };
   if (typeof module !== "undefined" && module.exports) module.exports = API;
   root.Engine = API;
 })(typeof window !== "undefined" ? window : globalThis);

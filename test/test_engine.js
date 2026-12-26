@@ -74,6 +74,38 @@ if (DATA.tqqq_open) {
   ok("next-open: 100%TQQQ (no real trades) still == B&H", relerr(nt.equity.at(-1), E.buyHold(DATA.tqqq,DATA.dates,nt.dates,1e5).at(-1))<1e-6);
 }
 
+// return-only overrides (price-only series for accounts not credited dividends)
+{
+  const sigP = {...base, rebalance:"signal", rebalanceBand:5, accountType:"taxAdvantaged", startDate:"2024-01-02"};
+  const ref = E.runBacktest(DATA, sigP);
+  const same = E.runBacktest({...DATA, tqqq_px:DATA.tqqq.slice(), sqqq_px:DATA.sqqq.slice(), tlt_px:DATA.tlt.slice(), anchor_px:(DATA.anchors.jepq||DATA.jepq).slice()}, sigP);
+  ok("px overrides equal to the originals reproduce results exactly", relerr(same.equity.at(-1), ref.equity.at(-1)) < 1e-12);
+  const k = DATA.dates.findIndex(d => d >= "2025-06-02"), f = 0.99;   // a 1% distribution on the anchor
+  const anc = (DATA.anchors.jepq||DATA.jepq).map((v, i) => i >= k ? v * f : v);
+  // signals come from the adjusted series, so with a fixed (weekly) cadence every trade date and target is identical
+  const wk = {...sigP, rebalance:"weekly"}, refW = E.runBacktest(DATA, wk), po = E.runBacktest({...DATA, anchor_px: anc}, wk);
+  const sig = b => b.rebalEvents.map(e => e.date + ":" + e.h.toFixed(6) + ":" + e.tqqq.toFixed(6)).join();
+  ok("price-only anchor lowers the result; signals and trade dates unchanged", po.equity.at(-1) < refW.equity.at(-1) && sig(po) === sig(refW));
+  const nt = E.runBacktest({...DATA, tqqq_px: DATA.tqqq.map((v, i) => i >= k ? v * f : v)}, {...base, enginePct:100, lookup:[{h:0,f:0},{h:1,f:0}], safetySwitch:false, rebalance:"weekly", startDate:"2024-01-02"});
+  ok("100% TQQQ with a 1% distribution removed ends exactly 1% lower", relerr(nt.equity.at(-1), E.buyHold(DATA.tqqq,DATA.dates,nt.dates,1e5).at(-1) * f) < 1e-6);
+}
+
+// FIFO tax estimate on real fills (paper account)
+{
+  const F = (time, symbol, side, qty, price) => ({ time: time + "T15:00:00Z", symbol, side, qty, price });
+  let t = E.fifoTax([F("2026-01-05","TQQQ","buy",10,100), F("2026-03-02","TQQQ","sell",5,120)]);
+  ok("FIFO: short-term gain taxed at 35%", relerr(t.years["2026"].st, 100) < 1e-12 && relerr(t.total, 35) < 1e-12);
+  t = E.fifoTax([F("2026-01-05","X","buy",10,100), F("2026-02-02","X","buy",10,200), F("2026-03-02","X","sell",10,150)]);
+  ok("FIFO: sells the OLDEST lot first (+$500, not average-cost $0)", relerr(t.years["2026"].st, 500) < 1e-12 && t.openLots.X === 10);
+  t = E.fifoTax([F("2025-01-02","X","buy",10,100), F("2026-01-02","X","sell",5,130), F("2026-01-05","X","sell",5,130)]);
+  ok("FIFO: held exactly one year = short-term; more than a year = long-term", relerr(t.years["2026"].st, 150) < 1e-12 && relerr(t.years["2026"].lt, 150) < 1e-12);
+  t = E.fifoTax([F("2024-01-02","L","buy",10,100), F("2026-03-02","S","buy",10,100), F("2026-04-01","S","sell",10,0.1+0*0), F("2026-05-01","L","sell",10,400)].map((x,i)=> i===2 ? {...x, price: 0.01} : x));
+  ok("netting: a short-term loss offsets a long-term gain before tax", relerr(t.total, (3000 - 999.9) * 0.15) < 1e-9);
+  t = E.fifoTax([F("2025-03-02","X","buy",10,100), F("2025-04-01","X","sell",10,50), F("2025-05-01","X","buy",10,100), F("2026-04-01","X","sell",10,180)]);
+  ok("loss carry-forward: 2025 -$500 reduces the 2026 short-term gain", t.years["2025"].tax === 0 && relerr(t.years["2026"].tax, 300 * 0.35) < 1e-9);
+  ok("running tax-owed series steps at each sale", t.points.length === 2 && t.points[0].cum === 0 && relerr(t.points[1].cum, 105) < 1e-9);
+}
+
 // sameClose timing: 100%TQQQ still == B&H
 const scTQ=E.runBacktest(DATA,{...base,enginePct:100,tradingCostBps:0,jepqRouteIncome:false,lookup:[{h:0,f:0},{h:1,f:0}],executeTiming:"sameClose"});
 ok("100%TQQQ sameClose == B&H", relerr(scTQ.equity.at(-1),E.buyHold(DATA.tqqq,DATA.dates,scTQ.dates,1e5).at(-1))<1e-9);

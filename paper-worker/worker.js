@@ -63,7 +63,7 @@ async function loadSeries(env, cutoff, expectedLast) {
   const notes = [];
   try {
     const s = buildSeries(parseYahoo(await yahooJSON("TQQQ")), parseYahoo(await yahooJSON("^VIX")), cutoff);
-    if (s.dates.length > 150 && s.dates[s.dates.length - 1] === expectedLast) return { ...s, source: "yahoo" };
+    if (s.dates.length > 150 && s.dates[s.dates.length - 1] === expectedLast && !s.lastVixFilled) return { ...s, source: "yahoo" };
     notes.push("yahoo ends " + s.dates[s.dates.length - 1]);
   } catch (e) { notes.push(String(e.message || e)); }
   if (env.DATA_URL) {
@@ -157,6 +157,8 @@ async function loadSeriesIntraday(env, today, prev, nowMs) {
   const s = buildSeries(T, V, today + "~");
   const n = s.dates.length;
   if (n < 150 || s.dates[n - 1] !== today || s.dates[n - 2] !== prev) throw new Error("Intraday series incomplete (ends " + s.dates[n - 1] + ", expected " + prev + " then " + today + ")");
+  if (s.lastVixFilled) throw new Error("No live VIX value for today — not trading on a stale VIX");
+  if (s.filled) console.log("[closeRebalance] repaired " + s.filled + " Yahoo bar(s) with missing fields");
   const age = (nowMs / 1000 - ((tj.chart.result[0].meta || {}).regularMarketTime || 0)) / 60;
   if (age > 20) throw new Error("Live TQQQ price is " + Math.round(age) + " min old — not trading on stale intraday data");
   return { ...s, source: "yahoo-intraday", priceAgeMin: Math.round(age) };
@@ -309,7 +311,16 @@ export default {
           const body = await req.json();
           const cfg = await readConfig(env);
           if (body.alertStrategies !== undefined) cfg.alertStrategies = body.alertStrategies;
-          if (body.activeStrategy !== undefined) cfg.activeStrategy = body.activeStrategy;
+          if (body.activeStrategy !== undefined) {
+            // Remember WHEN the traded strategy changed, so the dashboard can compare the account with the
+            // simulation of the strategy it was actually running (not today's choice replayed over all history).
+            const changed = JSON.stringify(cfg.activeStrategy || null) !== JSON.stringify(body.activeStrategy);
+            cfg.activeStrategy = body.activeStrategy;
+            if (changed && body.activeStrategy) {
+              cfg.activeSince = new Date().toISOString();
+              cfg.activeHistory = [{ name: body.activeStrategy.name, since: cfg.activeSince, executeTiming: (body.activeStrategy.params || {}).executeTiming }].concat(cfg.activeHistory || []).slice(0, 20);
+            }
+          }
           cfg.updated = new Date().toISOString();
           await kvPut(env, "config", cfg);
           return json({ ok: true, cfg }, 200, o);
@@ -343,6 +354,43 @@ export default {
         return json({ telegram: tg ? "sent" : (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID ? "FAILED (check the token/chat id)" : "not configured"),
                       instantEmail: gh ? "notifier started on GitHub" : (env.GH_DISPATCH_TOKEN ? "FAILED (check the token's Actions permission)" : "not configured") }, 200, o);
       }
+      if (url.pathname === "/fills") {   // every fill since `since` (oldest first), for the FIFO tax estimate
+        const since = /^\d{4}-\d{2}-\d{2}$/.test(url.searchParams.get("since") || "") ? url.searchParams.get("since") : etDate(Date.now() - 400 * 864e5);
+        const fills = []; let token = "";
+        for (let page = 0; page < 40; page++) {
+          const a = await alpaca(env, "/v2/account/activities/FILL?direction=asc&page_size=100&after=" + since + (token ? "&page_token=" + encodeURIComponent(token) : ""));
+          const arr = Array.isArray(a) ? a : [];
+          for (const x of arr) fills.push({ time: x.transaction_time, symbol: x.symbol, side: x.side, qty: +x.qty, price: +x.price });
+          if (arr.length < 100) break;
+          token = arr[arr.length - 1].id;
+        }
+        return json({ since, fills }, 200, o);
+      }
+      if (url.pathname === "/dividends") {   // distributions paid (Yahoo) vs dividends credited to the account (Alpaca)
+        const since = /^\d{4}-\d{2}-\d{2}$/.test(url.searchParams.get("since") || "") ? url.searchParams.get("since") : etDate(Date.now() - 365 * 864e5);
+        const syms = (url.searchParams.get("symbols") || "TQQQ,SQQQ,TLT,QQQ,JEPQ").split(",").map(s => s.trim().toUpperCase()).filter(s => /^[A-Z.^]{1,8}$/.test(s)).slice(0, 8);
+        const p1 = Math.floor(Date.parse(since + "T00:00:00Z") / 1000) - 10 * 86400, p2 = Math.floor(Date.now() / 1000);
+        const distributions = [];
+        for (const s of syms) {
+          try {
+            const r = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(s)}?period1=${p1}&period2=${p2}&interval=1d&events=div`, { headers: { "User-Agent": UA, "Accept": "application/json" } });
+            const res = (await r.json()).chart.result[0];
+            const ts = res.timestamp || [], close = res.indicators.quote[0].close, divs = (res.events && res.events.dividends) || {};
+            for (const k in divs) {
+              const ex = etDate(divs[k].date * 1000); if (ex < since) continue;
+              let prev = null; for (let i = ts.length - 1; i >= 0; i--) { if (etDate(ts[i] * 1000) < ex && close[i] != null) { prev = close[i]; break; } }
+              distributions.push({ symbol: s, exDate: ex, amount: +divs[k].amount, prevClose: prev, factor: prev ? 1 - divs[k].amount / prev : null });
+            }
+          } catch (e) { distributions.push({ symbol: s, error: String(e.message || e) }); }
+        }
+        let credited;
+        try {
+          const a = await alpaca(env, "/v2/account/activities?activity_types=DIV,DIVCGL,DIVCGS,DIVFEE,DIVFT,DIVNRA,DIVROC,DIVTW,DIVTXEX&after=" + since + "&page_size=100");
+          credited = (Array.isArray(a) ? a : []).map(x => ({ date: x.date, symbol: x.symbol, amount: +x.net_amount, type: x.activity_type }));
+        } catch (e) { credited = { error: String(e.message || e) }; }
+        distributions.sort((a, b) => String(a.exDate).localeCompare(String(b.exDate)));
+        return json({ since, distributions, credited }, 200, o);
+      }
       if (url.pathname === "/orders") {
         let oo = []; try { oo = await alpaca(env, "/v2/orders?status=all&limit=50&direction=desc"); } catch (e) {}
         return json({ orders: (Array.isArray(oo) ? oo : []).map(z => ({ symbol: z.symbol, side: z.side, qty: +z.filled_qty || +z.qty || 0, notional: z.notional != null ? +z.notional : null, price: +z.filled_avg_price || null, status: z.status, submitted: z.submitted_at, filled: z.filled_at })) }, 200, o);
@@ -371,8 +419,11 @@ export default {
   //   "15,45 21"  after-close signal alerts (+retry at :45, which reports errors)
   async scheduled(event, env, ctx) {
     const c = event.cron || "", min = new Date(event.scheduledTime || Date.now()).getUTCMinutes();
-    if (c.includes(" 21 ")) ctx.waitUntil(signalAlerts(env, { trigger: "cron " + c, final: min >= 45 }));
-    else if (c.startsWith("*/5")) ctx.waitUntil(closeRebalance(env, { trigger: "cron " + c }));
-    else ctx.waitUntil(autoRebalance(env, { trigger: "cron " + c }));
+    const job = c.includes(" 21 ") ? ["signalAlerts", signalAlerts(env, { trigger: "cron " + c, final: min >= 45 })]
+      : c.startsWith("*/5") ? ["closeRebalance", closeRebalance(env, { trigger: "cron " + c })]
+      : ["autoRebalance", autoRebalance(env, { trigger: "cron " + c })];
+    // One line per tick in Workers Logs (wrangler.toml [observability]) so missed or killed runs can be traced.
+    ctx.waitUntil(job[1].then(r => console.log(`[${job[0]}] ${c} -> ${r.status}${r.minutesToClose != null ? " (" + r.minutesToClose + " min to close)" : ""}${r.error ? " | " + r.error : ""}`),
+                              e => console.log(`[${job[0]}] ${c} -> CRASH ${e && e.message}`)));
   }
 };

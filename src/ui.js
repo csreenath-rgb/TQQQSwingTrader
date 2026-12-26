@@ -760,7 +760,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     try { await paperFetch("/config", { method: "POST", body: JSON.stringify({ alertStrategies: chosen }) }); if (st) { st.innerHTML = "Saved " + chosen.length + " strategy(ies) to your Worker — alerts use these automatically."; st.style.color = "var(--green)"; } }
     catch (e) { if (st) { st.innerHTML = "Couldn't save to Worker: " + e.message + " — use Export below as a fallback."; st.style.color = "var(--red)"; } }
   }
-  let paperCfg = { url: "", token: "" }, paperChart = null, workerActive = null;   // workerActive: the Worker's active strategy (source of truth)
+  let paperCfg = { url: "", token: "" }, paperChart = null, workerActive = null, workerActiveSince = null;   // workerActive: the Worker's active strategy (source of truth); workerActiveSince: when it became active
   function loadPaperCfg() { try { const c = JSON.parse(localStorage.getItem("lrs_paper")); if (c) paperCfg = c; } catch (e) {} }
   function savePaperCfg() { try { localStorage.setItem("lrs_paper", JSON.stringify(paperCfg)); } catch (e) {} }
   function targetsForParams(p) {
@@ -781,7 +781,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   async function pushActiveStrategy() {
     const a = paperActiveParams();
     if (!paperCfg.url) { setPaperStatus("Active strategy set locally: " + a.name + ". Connect the Worker to auto-apply to scheduled rebalancing.", false); return; }
-    try { await paperFetch("/config", { method: "POST", body: JSON.stringify({ activeStrategy: { name: a.name, params: a.params } }) }); workerActive = { name: a.name, params: a.params }; setPaperStatus("Active strategy saved to Worker: " + a.name + " — used by the manual button and the scheduled rebalance."); }
+    try { await paperFetch("/config", { method: "POST", body: JSON.stringify({ activeStrategy: { name: a.name, params: a.params } }) }); workerActive = { name: a.name, params: a.params }; workerActiveSince = new Date().toISOString(); setPaperStatus("Active strategy saved to Worker: " + a.name + " — used by the manual button and the scheduled rebalance."); }
     catch (e) { setPaperStatus("Set locally; couldn't reach Worker: " + e.message, true); }
   }
   async function paperFetch(path, opts) {
@@ -796,7 +796,24 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   function setPaperStatus(msg, warn) { const e = $("paperStatus"); if (e) { e.innerHTML = msg; e.style.color = warn ? "var(--red)" : "var(--muted)"; } }
   async function paperConnect() {
     setPaperStatus("Connecting&hellip;");
-    try { const d = await paperFetch("/account"); renderPaperAccount(d); setPaperStatus("Connected to your Alpaca paper account."); paperRuns(); }
+    try {
+      const d = await paperFetch("/account");
+      let div = null;   // dividends paid (Yahoo) vs credited (Alpaca), since the account started
+      try {
+        const h = d.history || {}, k = (h.equity || []).findIndex(v => v > 0);
+        if (k >= 0) {
+          const since = new Date(h.timestamp[k] * 1000).toLocaleDateString("en-CA", { timeZone: "America/New_York" });
+          const ak = String(paperActiveParams().params.anchorKey || "jepq").toUpperCase();
+          div = await paperFetch("/dividends?since=" + since + "&symbols=TQQQ,SQQQ,TLT,QQQ," + ak);
+        }
+      } catch (e) { div = { error: e.message }; }
+      let fills = null;   // every fill since the account started, for the FIFO tax estimate
+      try {
+        const h = d.history || {}, k = (h.equity || []).findIndex(v => v > 0);
+        if (k >= 0) fills = await paperFetch("/fills?since=" + new Date((h.timestamp[k] - 7 * 86400) * 1000).toLocaleDateString("en-CA", { timeZone: "America/New_York" }));
+      } catch (e) { fills = { error: e.message }; }
+      renderPaperAccount(d, div, fills); setPaperStatus("Connected to your Alpaca paper account."); paperRuns();
+    }
     catch (e) { setPaperStatus("Couldn't reach the worker: " + e.message + ". (Live trading works on the hosted site; this in-app preview can't reach external services.)", true); }
   }
   async function paperExecute() {
@@ -841,7 +858,22 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
       host.innerHTML = rows ? "<div class='scroll-x' style='margin-top:10px'><table class='cmp'><thead><tr><th style='text-align:left'>When (UTC)</th><th style='text-align:left'>Symbol</th><th style='text-align:left'>Side</th><th>Amount</th><th style='text-align:left'>Status</th></tr></thead><tbody>" + rows + "</tbody></table></div>" : "<div class='legend-note' style='margin-top:8px'>No orders yet.</div>";
     } catch (e) { host.innerHTML = "<div class='nl-status' style='color:var(--red)'>Couldn't load history: " + e.message + "</div>"; }
   }
-  function renderPaperAccount(d) {
+  // Price-only copies of the return series (for an account that isn't credited dividends): from each ex-date
+  // onward the series is scaled by (1 - dividend / prior close). Signals keep using the adjusted series.
+  function priceOnly(dist, anchorKey) {
+    const fac = new Array(D.dates.length).fill(1), bySym = {};
+    for (const x of dist) {
+      if (!x.factor || !x.exDate) continue;
+      const k = D.dates.findIndex(dd => dd >= x.exDate); if (k < 0) continue;
+      (bySym[x.symbol] = bySym[x.symbol] || fac.slice())[k] *= x.factor;
+    }
+    const scale = (arr, sym) => { if (!arr || !bySym[sym]) return arr; let c = 1; return arr.map((v, k) => (c *= bySym[sym][k], v * c)); };
+    const ak = String(anchorKey || "jepq"), AK = ak.toUpperCase(), anchor = (D.anchors && D.anchors[ak]) || D.jepq;
+    return { tqqq_px: scale(D.tqqq, "TQQQ"), sqqq_px: scale(D.sqqq, "SQQQ"), tlt_px: scale(D.tlt, "TLT"),
+             tqqq_open_px: scale(D.tqqq_open, "TQQQ"), sqqq_open_px: scale(D.sqqq_open, "SQQQ"), tlt_open_px: scale(D.tlt_open, "TLT"),
+             anchor_px: scale(anchor, AK), qqq_px: scale(D.qqq, "QQQ"), symbols: Object.keys(bySym) };
+  }
+  function renderPaperAccount(d, div, fills) {
     const host = $("paperAccount"); if (!host) return;
     const pl = d.last_equity ? d.equity - d.last_equity : 0, plpc = d.last_equity ? pl / d.last_equity : 0;
     const rows = (d.positions || []).map(p => "<tr><td style='text-align:left'>" + p.symbol + "</td><td>" + p.qty.toFixed(2) + "</td><td>" + money(p.market_value) + "</td><td style='color:" + (p.unrealized_pl >= 0 ? "var(--green)" : "var(--red)") + "'>" + money(p.unrealized_pl) + " (" + pct(p.unrealized_plpc) + ")</td></tr>").join("");
@@ -857,21 +889,75 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
       const labels = d.history.timestamp.map(t => new Date(t * 1000).toLocaleDateString("en-CA", { timeZone: "America/New_York" }));
       const eq = d.history.equity;
       const datasets = [{ label: "Actual paper equity", data: eq, borderColor: cssVar("--ink"), borderWidth: 1.8, pointRadius: 0, tension: 0, fill: false }];
-      // Overlay: the active strategy simulated over the same days, from the same starting equity, pretax, no costs,
-      // next-open fills -- i.e. what the account "should" have done. Divergence = execution/timing/scheduling effects.
-      let note = "";
+      // Overlays, all scaled to the account's own equity: TQQQ / QQQ buy-and-hold since the account started, and the
+      // ACTIVE strategy simulated from the day it became active (at the account's equity that day), pretax, no costs,
+      // with the strategy's own execution timing. Before that day the account was trading a different strategy, so
+      // replaying today's strategy over the whole history would not describe this account.
+      const lines = [];
       const i0 = eq.findIndex(v => v > 0), start = labels[i0], end = D.dates[D.dates.length - 1];
-      if (i0 >= 0 && start && start >= D.dates[0] && start < end) {
-        const a = paperActiveParams();
-        const bt = E.runBacktest(D, { ...a.params, startDate: start, endDate: end, initialCapital: eq[i0], accountType: "taxAdvantaged", tradingCostBps: 0, executeTiming: "nextOpen" });
-        if (!bt.error) {
-          const byDate = {}; bt.dates.forEach((x, k) => byDate[x] = bt.equity[k]);
-          const sim = labels.map(x => byDate[x] != null ? byDate[x] : null);
-          datasets.push({ label: "Simulated: " + a.name, data: sim, borderColor: "#6366f1", borderDash: [5, 4], borderWidth: 1.6, pointRadius: 0, tension: 0, fill: false, spanGaps: true });
-          const lastA = [...eq].reverse().find(v => v > 0), lastS = [...sim].reverse().find(v => v != null);
-          if (lastA && lastS) note = "Since " + start + ": actual " + pct(lastA / eq[i0] - 1) + " vs simulated " + pct(lastS / eq[i0] - 1) + " (" + a.name + ", pretax, no costs, next-open fills).";
+      const idx = {}; D.dates.forEach((x, k) => idx[x] = k);
+      const lastA = [...eq].reverse().find(v => v > 0);
+      // Dividends: if Alpaca paper credited none of the distributions paid while the account existed, the benchmark
+      // and simulated lines use price-only returns (what this account can actually earn). Signals are unaffected.
+      let PXD = null, divLine = "";
+      if (div && Array.isArray(div.distributions) && Array.isArray(div.credited)) {
+        const dist = div.distributions.filter(x => x.factor), bySym = {};
+        dist.forEach(x => bySym[x.symbol] = (bySym[x.symbol] || 0) + 1);
+        const summary = Object.keys(bySym).map(s => s + " ×" + bySym[s]).join(", ");
+        if (!div.credited.length && dist.length >= 2) {
+          PXD = priceOnly(dist, paperActiveParams().params.anchorKey);
+          divLine = "Dividends: Alpaca paper credited <b>none</b> of the " + dist.length + " distributions paid since " + div.since + " (" + summary + "), so the simulated and buy-and-hold lines use <b>price-only</b> returns to match this account.";
+        } else if (div.credited.length) divLine = "Dividends: Alpaca credited " + money(div.credited.reduce((s, x) => s + (x.amount || 0), 0)) + " in " + div.credited.length + " payment(s) since " + div.since + "; lines use total return.";
+      } else if (div && div.error) divLine = "Dividend check unavailable (" + div.error + ") — deploy the updated Worker (npx wrangler deploy).";
+      if (i0 >= 0 && start && idx[start] != null) {
+        const head = ["Since " + start + ": actual " + pct(lastA / eq[i0] - 1)];
+        for (const [sym, label, color] of [["tqqq", "TQQQ buy & hold", "#94a3b8"], ["qqq", "QQQ buy & hold", "#64748b"]]) {
+          const S = (PXD && PXD[sym + "_px"]) || D[sym], base = S[idx[start]];
+          const ser = labels.map((x, k) => (k >= i0 && idx[x] != null) ? eq[i0] * S[idx[x]] / base : null);
+          datasets.push({ label, data: ser, borderColor: color, borderWidth: 1.2, pointRadius: 0, tension: 0, fill: false, spanGaps: true });
+          const last = [...ser].reverse().find(v => v != null); if (last) head.push(label.split(" ")[0] + " " + pct(last / eq[i0] - 1));
+        }
+        lines.push(head.join(" &middot; "));
+        const a = paperActiveParams(), sameDay = a.params.executeTiming === "sameClose";
+        const sinceDay = workerActiveSince ? new Date(workerActiveSince).toLocaleDateString("en-CA", { timeZone: "America/New_York" }) : null;
+        let j0 = i0;
+        if (sinceDay) { const k = labels.findIndex((x, n) => n >= i0 && x >= sinceDay); if (k >= 0) j0 = Math.max(i0, k - 1); }   // start at the prior close
+        const sStart = labels[j0];
+        if (idx[sStart] != null && sStart < end) {
+          const simP = { ...a.params, startDate: sStart, endDate: end, initialCapital: eq[j0], accountType: "taxAdvantaged", tradingCostBps: 0 };
+          const bt = E.runBacktest(PXD ? { ...D, ...PXD } : D, simP);
+          if (PXD && !bt.error) {   // what the dividends would have been worth over the same window
+            const tr = E.runBacktest(D, simP);
+            if (!tr.error) divLine += " Over the simulated window they'd have added " + pct(tr.equity[tr.equity.length - 1] / bt.equity[bt.equity.length - 1] - 1) + " with a real brokerage.";
+          }
+          if (!bt.error) {
+            const byDate = {}; bt.dates.forEach((x, k) => byDate[x] = bt.equity[k]);
+            const sim = labels.map(x => byDate[x] != null ? byDate[x] : null);
+            datasets.splice(1, 0, { label: "Simulated: " + a.name, data: sim, borderColor: "#6366f1", borderDash: [5, 4], borderWidth: 1.6, pointRadius: 0, tension: 0, fill: false, spanGaps: true });
+            const lastS = [...sim].reverse().find(v => v != null);
+            if (lastS) lines.push("Since " + sStart + " (" + a.name + " active): actual " + pct(lastA / eq[j0] - 1) + " vs simulated " + pct(lastS / eq[j0] - 1) +
+              " (pretax, no costs, " + (sameDay ? "same-day fills near the close" : "next-open fills") + ")" + (j0 > i0 ? ". Before " + sStart + " the account was trading a different strategy." : "."));
+          }
         }
       }
+      if (divLine) lines.push(divLine);
+      // Estimated taxes on the account's REAL fills (FIFO lots), at the active strategy's rates. The paper account
+      // never pays them, so the after-tax line subtracts the tax owed on gains realized so far.
+      if (fills && Array.isArray(fills.fills) && fills.fills.length && i0 >= 0) {
+        const tp = paperActiveParams().params;
+        const credited = (div && Array.isArray(div.credited)) ? div.credited.map(x => ({ date: x.date, amount: x.amount })) : [];
+        const tx = E.fifoTax(fills.fills, { stRate: tp.stRate, ltRate: tp.ltRate, incomeRate: tp.incomeRate, income: credited });
+        let pi = 0;
+        const owed = labels.map(x => { while (pi < tx.points.length && tx.points[pi].date <= x) pi++; return pi ? tx.points[pi - 1].cum : 0; });
+        const at = eq.map((v, k) => (k >= i0 && v > 0) ? v - owed[k] : null);
+        datasets.splice(1, 0, { label: "Actual after-tax (estimated)", data: at, borderColor: "#dc2626", borderDash: [2, 3], borderWidth: 1.6, pointRadius: 0, tension: 0, fill: false, spanGaps: true });
+        const yrs = Object.keys(tx.years).sort().map(y => { const r = tx.years[y]; return y + ": " + money(r.tax) + " (short-term gains " + money(r.st) + " @" + (tp.stRate != null ? tp.stRate : 35) + "%, long-term " + money(r.lt) + " @" + (tp.ltRate != null ? tp.ltRate : 15) + "%" + (r.income ? ", dividends " + money(r.income) : "") + ")"; }).join(" · ");
+        const lastAT = [...at].reverse().find(v => v != null);
+        lines.push("Estimated tax on actual trades (first-in first-out, realized gains): " + yrs + ". After-tax actual since " + start + ": " + pct(lastAT / eq[i0] - 1) + " vs " + pct(lastA / eq[i0] - 1) + " pretax" +
+          (tx.carryForward.st < 0 || tx.carryForward.lt < 0 ? "; loss carried forward " + money(-(tx.carryForward.st + tx.carryForward.lt)) : "") +
+          ". Wash sales, state tax and unrealized gains are not included" + (tx.unmatched > 1 ? "; " + money(tx.unmatched) + " of sales had no matching buy in the fill history" : "") + ".");
+      } else if (fills && fills.error) lines.push("Tax estimate unavailable (" + fills.error + ") — deploy the updated Worker (npx wrangler deploy).");
+      const note = lines.join("<br>");
       if (paperChart) paperChart.destroy();
       paperChart = new Chart($("paperChart"), { type: "line", data: { labels, datasets },
         options: { responsive: true, maintainAspectRatio: false, animation: false, interaction: { mode: "index", intersect: false }, plugins: { legend: { display: datasets.length > 1, position: "bottom", labels: { boxWidth: 12, font: { size: 10 }, color: cssVar("--ink") } }, tooltip: { callbacks: { label: c => c.dataset.label + ": " + (c.parsed.y == null ? "" : money(c.parsed.y)) } } }, scales: { x: { ticks: { maxTicksLimit: 8, color: cssVar("--tick"), font: { size: 10 } }, grid: { display: false } }, y: { ticks: { callback: v => moneyShort(v), color: cssVar("--tick"), font: { size: 10 } }, grid: { color: cssVar("--grid") } } } } });
@@ -945,6 +1031,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     try {
       const conf = await paperFetch("/config");
       workerActive = (conf.activeStrategy && conf.activeStrategy.params) ? conf.activeStrategy : null;
+      workerActiveSince = conf.activeSince || conf.updated || null;   // older Workers only stored "updated"
       renderPaperActiveSel();
       let dv = null; try { dv = localStorage.getItem("lrs_default_version"); } catch (e) {}
       if (workerActive && !dv) {
