@@ -901,13 +901,17 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
       // and simulated lines use price-only returns (what this account can actually earn). Signals are unaffected.
       let PXD = null, divLine = "";
       if (div && Array.isArray(div.distributions) && Array.isArray(div.credited)) {
-        const dist = div.distributions.filter(x => x.factor), bySym = {};
-        dist.forEach(x => bySym[x.symbol] = (bySym[x.symbol] || 0) + 1);
-        const summary = Object.keys(bySym).map(s => s + " ×" + bySym[s]).join(", ");
-        if (!div.credited.length && dist.length >= 2) {
-          PXD = priceOnly(dist, paperActiveParams().params.anchorKey);
-          divLine = "Dividends: Alpaca paper credited <b>none</b> of the " + dist.length + " distributions paid since " + div.since + " (" + summary + "), so the simulated and buy-and-hold lines use <b>price-only</b> returns to match this account.";
-        } else if (div.credited.length) divLine = "Dividends: Alpaca credited " + money(div.credited.reduce((s, x) => s + (x.amount || 0), 0)) + " in " + div.credited.length + " payment(s) since " + div.since + "; lines use total return.";
+        // Alpaca paper credits SOME distributions (e.g. later JEPQ payments) and not others, so match each one:
+        // credited = a credit for the same symbol dated from the ex-date to 21 days after it (the pay date).
+        const plus = (dd, n) => new Date(Date.parse(dd + "T12:00:00Z") + n * 864e5).toISOString().slice(0, 10);
+        const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" });
+        const dist = div.distributions.filter(x => x.factor);
+        const isCredited = x => div.credited.some(c => c.symbol === x.symbol && c.date >= x.exDate && c.date <= plus(x.exDate, 21));
+        const miss = dist.filter(x => !isCredited(x)), pending = miss.filter(x => plus(x.exDate, 21) >= today);
+        const sum = arr => { const m = {}; arr.forEach(x => m[x.symbol] = (m[x.symbol] || 0) + 1); return Object.keys(m).map(s => s + " ×" + m[s]).join(", "); };
+        if (miss.length) PXD = priceOnly(miss, paperActiveParams().params.anchorKey);
+        divLine = "Dividends since " + div.since + ": Alpaca credited " + (dist.length - miss.length) + " of " + dist.length + " distributions (" + money(div.credited.reduce((s, x) => s + (x.amount || 0), 0)) + ")" +
+          (miss.length ? "; <b>not credited</b>: " + sum(miss) + (pending.length ? " (" + pending.length + " recent — may still be paid)" : "") + ", so the simulated and buy-and-hold lines use price-only returns for those." : "; lines use total return.");
       } else if (div && div.error) divLine = "Dividend check unavailable (" + div.error + ") — deploy the updated Worker (npx wrangler deploy).";
       if (i0 >= 0 && start && idx[start] != null) {
         const head = ["Since " + start + ": actual " + pct(lastA / eq[i0] - 1)];
