@@ -28,7 +28,7 @@ jobs:
       - name: Fetch latest bars and update data
         run: python scripts/update_data.py
       - name: Rebuild dashboard
-        run: node build.js
+        run: npm ci && node build.js
       - name: Sanity test (engine on refreshed data)
         run: node test/test_engine.js
       - name: Commit refreshed data

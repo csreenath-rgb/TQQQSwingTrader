@@ -32,6 +32,7 @@ jobs:
         run: npm install
       - name: Build dashboard
         run: node build.js
+      - run: npm run test:backup
       - name: Run test suite (engine + UI + alert script)
         run: |
           set -o pipefail

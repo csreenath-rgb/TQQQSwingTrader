@@ -118,6 +118,10 @@ Leveraged/inverse ETFs carry severe decay and loss risk. **Not investment advice
 
 ## Restore saved versions after clearing browser data
 
-Replace `data/versions.json` with the dashboard's **Export all (.json)** download named `strategy_versions.json`. Keep only the top-level `versions` list if you want to omit current settings and the export date. Review the contents before publishing because visitors can read the bundled versions. Run `node build.js` for local use. Commit the seed and rebuild the hosted dashboard to publish changes.
+On a new browser the dashboard loads the embedded seed immediately and checks GitHub for the latest saved versions. Local versions, including intentional deletions, take priority on later visits. **Restore from GitHub** asks before replacing them. Export first if you need both copies.
 
-The dashboard copies the seed once when no current or older saved state exists. Local edits and deletions, including an empty saved list, take priority. To update the recovery copy, repeat the export and rebuild. Browser edits never update the repository automatically.
+To enable automatic uploads, connect your existing Worker address and owner token under Paper Trading, then select **Auto backup to public GitHub** beside the saved versions. Repeat after clearing site data. Names and strategy parameters are public, including previous revisions. The backup excludes the Worker token, trading credentials, unsaved controls and local preferences.
+
+Saves, updates, imports and deletions queue the latest list. Wait for **Synced** before clearing site data. Pending edits retry when the dashboard reconnects or reopens. A conflict keeps your local list. Export it first, then restore the remote copy or deliberately replace it with **Back up now**. Backups do not change the Worker's active trading configuration.
+
+The Worker checks the owner header and validates the snapshot before using its existing Actions dispatch permission. The strategy-backup workflow writes only `data/versions.json` with the expected file revision. A manual run with no input tests the authenticated path using the current list. The embedded fallback refreshes at the next dashboard build. Run `npm ci`, `npm test` and `npm run test:backup` to verify locally.

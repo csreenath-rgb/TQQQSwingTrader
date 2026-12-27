@@ -1,0 +1,46 @@
+name: Strategy backup
+on:
+  workflow_dispatch:
+    inputs:
+      snapshot:
+        description: Validated strategy snapshot. Leave empty to test the Worker with the current versions.
+        required: false
+        type: string
+permissions:
+  contents: write
+jobs:
+  backup:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm ci --ignore-scripts
+      - name: Back up current versions through the authenticated Worker
+        if: inputs.snapshot == ''
+        env:
+          WORKER_URL: ${{ secrets.PAPER_WORKER_URL }}
+          ACCESS_TOKEN: ${{ secrets.PAPER_ACCESS_TOKEN }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+          const base = execFileSync("git", ["rev-parse", "HEAD:data/versions.json"], {encoding:"utf8"}).trim();
+          const { versions } = JSON.parse(readFileSync("data/versions.json","utf8"));
+          const result = await fetch(new URL("/strategy-backup", process.env.WORKER_URL), {
+            method:"POST", redirect:"error",
+            headers:{"content-type":"application/json","x-access-token":process.env.ACCESS_TOKEN},
+            body:JSON.stringify({base,versions})
+          });
+          if (result.status !== 202) throw Error("Worker returned " + result.status);
+          NODE
+      - name: Commit only if the file revision still matches
+        if: inputs.snapshot != ''
+        env:
+          SNAPSHOT: ${{ inputs.snapshot }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node backup/write.ts

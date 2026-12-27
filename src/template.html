@@ -200,6 +200,13 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
           <span class="legend-note" id="chartNote"></span>
         </div>
         <div class="versions" id="versionChips"></div>
+        <div class="versions">
+          <label><input type="checkbox" id="backupAuto"> Auto backup to public GitHub</label>
+          <button class="btn ghost" id="backupNow">Back up now</button>
+          <button class="btn ghost" id="backupRestore">Restore from GitHub</button>
+          <button class="btn ghost" id="backupRetry">Retry</button>
+        </div>
+        <div class="hint" id="backupStatus" role="status"></div>
         <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn ghost" id="btnExportVers" style="font-size:11px;padding:5px 9px">Export all (.json)</button>
           <button class="btn ghost" id="btnImportVers" style="font-size:11px;padding:5px 9px">Import (.json/.md)</button>

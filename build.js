@@ -7,7 +7,11 @@ if (!Array.isArray(versions) || versions.some(v => !v || !v.id || !v.name || !v.
   throw new Error("Expected a dashboard versions export in data/versions.json");
 }
 const seededUI = ui.replace("/*__VERSIONS__*/[]", () => JSON.stringify(versions).replace(/</g, "\\u003c"));
-const html = tpl.replace("/*__ENGINE__*/", () => eng).replace("/*__DATA__*/", () => data).replace("/*__UI__*/", () => seededUI);
+const backup = require("esbuild").buildSync({
+  entryPoints: [path.join(root, "backup/browser.ts")], bundle: true, globalName: "StrategyBackup",
+  minify: true, write: false, target: "es2022"
+}).outputFiles[0].text;
+const html = tpl.replace("/*__ENGINE__*/", () => eng).replace("/*__DATA__*/", () => data).replace("/*__UI__*/", () => backup + "\n" + seededUI);
 fs.mkdirSync(path.join(root, "public"), { recursive: true });
 fs.writeFileSync(path.join(root, "public/index.html"), html);
 fs.writeFileSync(path.join(root, "index.html"), html);

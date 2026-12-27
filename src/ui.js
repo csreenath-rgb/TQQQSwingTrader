@@ -37,6 +37,7 @@
   let params = structuredClone(DEFAULTS);
   let prevAnchor = params.anchorKey;
   let versions = [];
+  let backup, freshBrowser = false;
   let editingVersionId = null;
   let compare = { qqq: true, tqqq: true, ver: {} };
   let chart = null, currentChartType = "equity";
@@ -581,7 +582,7 @@
     document.querySelectorAll("[data-del]").forEach(b => b.onclick = () => {
       versions = versions.filter(v => v.id !== b.dataset.del);
       if (editingVersionId === b.dataset.del) { editingVersionId = null; $("btnUpdate").style.display = "none"; }
-      persist(); run();
+      persist(); backup?.change(); run();
     });
     renderDashDefault();
     const pas = $("paperActiveSel");
@@ -602,14 +603,17 @@
     versions.push({ id, name, color: PALETTE[(versions.length + 1) % PALETTE.length], params: readParams() });
     compare.ver[id] = true; editingVersionId = id;
     $("btnUpdate").style.display = ""; $("btnUpdate").textContent = "Update “" + name + "”";
-    persist(); run();
+    persist(); backup?.change(); run();
   }
   function updateVersion() {
     const v = versions.find(x => x.id === editingVersionId); if (!v) return;
-    v.params = readParams(); persist(); run(); setNL(`Updated "${v.name}".`);
+    v.params = readParams(); persist(); backup?.change(); run(); setNL(`Updated "${v.name}".`);
   }
 
-  function persist() { try { localStorage.setItem("lrs_state_v4", JSON.stringify({ params: readParams(), versions, compare, editingVersionId })); } catch (e) { storageBlocked = true; } }
+  function persist() {
+    if (backup?.stale()) return;
+    try { localStorage.setItem("lrs_state_v4", JSON.stringify({ params: readParams(), versions, compare, editingVersionId })); } catch (e) { storageBlocked = true; }
+  }
   function restore() {
     try { localStorage.setItem("lrs_probe", "1"); localStorage.removeItem("lrs_probe"); } catch (e) { storageBlocked = true; }
     try {
@@ -617,6 +621,7 @@
       let migrated = false;
       if (!s) { for (const k of ["lrs_state_v3", "lrs_state_v2"]) { const o = JSON.parse(localStorage.getItem(k)); if (o && (o.params || (o.versions && o.versions.length))) { s = o; migrated = true; break; } } }
       if (!s) {
+        freshBrowser = true;
         const seed = /*__VERSIONS__*/[];
         if (seed.length) {
           s = { versions: seed.map(v => ({ ...v, params: { ...DEFAULTS, ...v.params } })) };
@@ -647,7 +652,7 @@
       let incoming = obj.versions || (Array.isArray(obj) ? obj : (obj.params ? [obj] : (obj.enginePct != null ? [{ name: f.name.replace(/\.[^.]+$/, ""), params: obj }] : [])));
       let n = 0;
       incoming.forEach(v => { if (v && v.params) { const id = "v" + Date.now() + "_" + (n++); versions.push({ id, name: v.name || ("import" + n), color: v.color || PALETTE[versions.length % PALETTE.length], params: { ...DEFAULTS, ...v.params } }); compare.ver[id] = true; } });
-      if (n) { persist(); run(); setNL("Imported " + n + " version(s)."); } else setNL("No strategy versions found in that file.", true);
+      if (n) { persist(); backup?.change(); run(); setNL("Imported " + n + " version(s)."); } else setNL("No strategy versions found in that file.", true);
     };
     rd.readAsText(f); ev.target.value = "";
   }
@@ -986,7 +991,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     $("paperUrl").value = paperCfg.url || ""; $("paperToken").value = paperCfg.token || "";
     const pas = $("paperActiveSel");
     if (pas) { renderPaperActiveSel(); pas.onchange = () => { paperCfg.activeId = pas.value; savePaperCfg(); if (pas.value !== "__worker") pushActiveStrategy(); else setPaperStatus("Following the Worker's active strategy: " + (workerActive ? workerActive.name : "—")); }; }
-    $("btnPaperConnect").onclick = () => { paperCfg.url = $("paperUrl").value.trim(); paperCfg.token = $("paperToken").value.trim(); savePaperCfg(); paperConnect(); };
+    $("btnPaperConnect").onclick = () => { paperCfg.url = $("paperUrl").value.trim(); paperCfg.token = $("paperToken").value.trim(); savePaperCfg(); paperConnect(); backup?.retry(); };
     $("btnPaperExec").onclick = paperExecute;
     $("btnPaperHistory").onclick = paperHistory;
     $("btnPaperDry").onclick = paperDryRun;
@@ -1077,6 +1082,18 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     document.querySelectorAll("#chartTabs .tab").forEach(t => t.onclick = () => renderChart(t.dataset.chart));
     run();
     paperBootstrap();
+    backup = StrategyBackup.start({
+      read: () => versions,
+      connected: () => !!(paperCfg.url && paperCfg.token),
+      send: body => paperFetch("/strategy-backup", { method: "POST", body, redirect: "error", signal: AbortSignal.timeout(20000) }),
+      replace: list => {
+        versions = list;
+        editingVersionId = null;
+        $("btnUpdate").style.display = "none";
+        compare.ver = {};
+        persist(); run();
+      }
+    }, freshBrowser);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init); else init();
 })();

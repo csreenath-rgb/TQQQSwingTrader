@@ -1,3 +1,4 @@
+import { dispatch } from "../backup/worker.ts";
 import { planRebalance } from "./rebalance.mjs";
 import { ENGINE_DEFAULTS, etDate, parseYahoo, buildSeries, seriesFromDataset, computeTarget, toTargets, cadenceDue, bandFor, closeWindow, isSameDay, patchToday } from "./signal.mjs";
 const cors = o => ({ "Access-Control-Allow-Origin": o, "Access-Control-Allow-Methods": "GET,POST,OPTIONS", "Access-Control-Allow-Headers": "content-type,x-access-token", "Access-Control-Max-Age": "86400" });
@@ -302,6 +303,10 @@ export default {
     const o = env.ALLOW_ORIGIN || "*";
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors(o) });
     const url = new URL(req.url);
+    if (url.pathname === "/strategy-backup") {
+      const status = await dispatch(req, env).catch(() => 502);
+      return json(status === 202 ? { queued: true } : { error: "Backup request failed (" + status + ")" }, status, o);
+    }
     if (env.ACCESS_TOKEN) { const t = req.headers.get("x-access-token") || url.searchParams.get("token"); if (t !== env.ACCESS_TOKEN) return json({ error: "unauthorized" }, 403, o); }
     try {
       if (url.pathname === "/health") return json({ ok: true, kv: !!env.CONFIG, scheduler: "cloudflare-cron", telegram: !!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID), instantEmail: !!(env.GH_DISPATCH_TOKEN && env.GH_REPO) }, 200, o);
