@@ -1,0 +1,60 @@
+import { z } from "zod";
+import { params } from "../backup/schema";
+
+const strategy = z.object({ name: z.string().min(1), params, alert: z.boolean().optional() });
+const config = z.object({
+  activeStrategy: strategy.nullish(),
+  alertStrategies: z.array(strategy).optional()
+});
+
+export function alignment(input: unknown) {
+  const parsed = config.safeParse(input);
+  if (!parsed.success) return { level: "unknown", text: "Cannot verify alerts. Check the Worker configuration." };
+  const active = parsed.data.activeStrategy;
+  if (!active) return { level: "unknown", text: "No active paper strategy to compare with live alerts." };
+  const alerts = (parsed.data.alertStrategies || []).filter(item => item.alert !== false);
+  // The scheduler follows the active paper strategy when no explicit alerts are enabled.
+  if (!alerts.length) return { level: "ok", text: "Alerts follow the paper strategy by default · " + active.name };
+  const sameName = alerts.find(item => item.name === active.name);
+  const differences = sameName ? (Object.keys(active.params) as (keyof typeof active.params)[])
+    .filter(k => JSON.stringify(active.params[k]) !== JSON.stringify(sameName.params[k])) : [];
+  if (!sameName || differences.length || alerts.length !== 1) {
+    const detail = differences.length ? " Different settings: " + differences.join(", ") + "." : "";
+    return { level: "warning", text: "Alert mismatch · Paper: " + active.name + " · Live alerts: " +
+      alerts.map(a => a.name).join(", ") + "." + detail + " Review the live alert selections." };
+  }
+  return { level: "ok", text: "Live alerts match paper trading · " + active.name };
+}
+
+export function monitor(read: () => Promise<unknown>, connected: () => boolean) {
+  const status = document.getElementById("alignmentStatus")!;
+  let generation = 0;
+  function show(level: string, text: string) {
+    status.dataset.level = level;
+    status.textContent = text + " · " + new Date().toLocaleTimeString();
+  }
+  async function check(write?: () => Promise<unknown>) {
+    const id = ++generation;
+    if (!write && !connected()) {
+      show("unknown", "Sign in or connect the Worker to verify live alerts");
+      return;
+    }
+    try {
+      const result = await (write || read)();
+      if (id === generation) {
+        const report = alignment(write ? z.object({cfg:z.unknown()}).parse(result).cfg : result);
+        show(report.level, report.text);
+      }
+      return result;
+    } catch (error) {
+      if (id === generation) show("unknown", "Unable to verify live alerts. Check your Worker connection.");
+      if (write) throw error;
+    }
+  }
+  document.getElementById("checkAlignment")!.onclick = () => check();
+  const refresh = () => { if (!document.hidden && connected()) void check(); };
+  document.addEventListener("visibilitychange", refresh);
+  window.addEventListener("online", refresh);
+  window.setInterval(refresh, 300000);
+  return check;
+}

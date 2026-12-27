@@ -1,5 +1,6 @@
 import { z } from "zod";
 export { ownerPanel } from "../owner/browser";
+export { monitor } from "../owner/alignment";
 export { worker } from "../owner/preferences";
 import { endpoint, fileSchema, sha, versionsSchema, type Versions } from "./schema";
 

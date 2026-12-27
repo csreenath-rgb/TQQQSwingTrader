@@ -581,6 +581,7 @@
     document.querySelectorAll("[data-load]").forEach(el => el.onclick = () => loadVersion(el.dataset.load));
     document.querySelectorAll("[data-del]").forEach(b => b.onclick = () => {
       versions = versions.filter(v => v.id !== b.dataset.del);
+      delete compare.ver[b.dataset.del];
       if (editingVersionId === b.dataset.del) { editingVersionId = null; $("btnUpdate").style.display = "none"; }
       persist(); backup?.change(); run();
     });
@@ -798,7 +799,12 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     try { await paperFetch("/config", { method: "POST", body: JSON.stringify({ activeStrategy: { name: a.name, params: a.params } }) }); workerActive = { name: a.name, params: a.params }; workerActiveSince = new Date().toISOString(); setPaperStatus("Active strategy saved to Worker: " + a.name + " — used by the manual button and the scheduled rebalance."); }
     catch (e) { setPaperStatus("Set locally; couldn't reach Worker: " + e.message, true); }
   }
+  let checkAlignment;
   async function paperFetch(path, opts) {
+    if (path === "/config") return checkAlignment(opts ? () => workerRequest(path, opts) : undefined);
+    return workerRequest(path, opts);
+  }
+  async function workerRequest(path, opts) {
     if (!paperCfg.url) throw new Error("Set your worker URL first.");
     const o = opts || {}; o.headers = Object.assign({ "content-type": "application/json" }, o.headers || {});
     if (ownerSession()) o.headers["x-dashboard-session"] = ownerSession();
@@ -996,7 +1002,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     $("paperUrl").value = paperCfg.url || ""; $("paperToken").value = paperCfg.token || "";
     const pas = $("paperActiveSel");
     if (pas) { renderPaperActiveSel(); pas.onchange = () => { paperCfg.activeId = pas.value; savePaperCfg(); if (pas.value !== "__worker") pushActiveStrategy(); else setPaperStatus("Following the Worker's active strategy: " + (workerActive ? workerActive.name : "—")); }; }
-    $("btnPaperConnect").onclick = () => { paperCfg.url = $("paperUrl").value.trim(); paperCfg.token = $("paperToken").value.trim(); savePaperCfg(); paperConnect(); backup?.retry(); };
+    $("btnPaperConnect").onclick = () => { paperCfg.url = $("paperUrl").value.trim(); paperCfg.token = $("paperToken").value.trim(); savePaperCfg(); checkAlignment(); paperConnect(); backup?.retry(); };
     $("btnPaperExec").onclick = paperExecute;
     $("btnPaperHistory").onclick = paperHistory;
     $("btnPaperDry").onclick = paperDryRun;
@@ -1065,6 +1071,10 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   }
 
   function init() {
+    checkAlignment = StrategyBackup.monitor(
+      () => workerRequest("/config", { cache: "no-store", signal: AbortSignal.timeout(15000) }),
+      () => !!(paperCfg.url && (paperCfg.token || ownerSession()))
+    );
     $("dataBadge").innerHTML = `${META.start} &rarr; ${META.end} &middot; ${META.n.toLocaleString()} days &middot; ${META.source}`;
     $("envNote").innerHTML = (window.cowork && window.cowork.askClaude) ? "AI plain-English editing: ON" : "AI editing off — using built-in parser";
     $("foot").innerHTML = `Anchors before their launch are calibrated proxies. Leveraged-ETF prices include fund expense ratios. Taxes are modeled (average-cost basis, yearly payment, no wash-sale rule) — an approximation, not tax advice. ADX = Average Directional Index (whipsaw); the ADX <i>anchor</i> is the Adams Diversified Equity Fund. Educational tool, not investment advice.`;

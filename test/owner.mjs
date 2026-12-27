@@ -29,6 +29,8 @@ try {
   }});
   let proof, lastSession, writes = 0, stored, backups = 0, configWrites = 0;
   const versions = JSON.parse(readFileSync("data/versions.json"));
+  let config = process.env.LIVE_CFG ? JSON.parse(process.env.LIVE_CFG) :
+    {activeStrategy:versions.versions[0],alertStrategies:versions.versions.slice(0,1)};
   const errors = [];
   page.on("pageerror",e=>errors.push(e.message));
   page.on("dialog",d=>d.type()==="prompt" ? d.accept("Test automatic backup") : d.accept());
@@ -49,6 +51,10 @@ try {
     if (["/account","/config","/runs","/strategy-backup"].includes(path)) {
       if (path === "/config" && request.method() === "POST") configWrites++;
       assert.equal((await call("/owner/read",session)).status,200);
+      if (path === "/config") {
+        if (body) Object.assign(config,JSON.parse(body));
+        return route.fulfill({headers:{"access-control-allow-origin":"*"},json:body ? {cfg:config} : config});
+      }
       if (path === "/strategy-backup") { backups++; versions.versions=JSON.parse(body).versions; }
       return route.fulfill({headers:{"access-control-allow-origin":"*"},json:{}});
     }
@@ -68,6 +74,23 @@ try {
   assert(!JSON.stringify(stored).includes("test-only"));
   assert.equal(await page.inputValue("#paperToken"),"");
   if (versions.versions.length) {
+    const active = config.activeStrategy;
+    const check = async (list,level,pattern) => {
+      config.alertStrategies = list;
+      await page.evaluate(()=>document.getElementById("alignmentStatus").removeAttribute("data-level"));
+      await page.click("#checkAlignment");
+      await page.waitForSelector('#alignmentStatus[data-level="'+level+'"]',{timeout:5000});
+      assert.match(await page.textContent("#alignmentStatus"),pattern);
+    };
+    await page.waitForSelector('#alignmentStatus[data-level="ok"]',{timeout:5000});
+    await check([{...active,name:"Other"}],"warning",/Other/);
+    await check([{...active,params:{...active.params,smaWindow:active.params.smaWindow+1}}],"warning",/smaWindow/);
+    await check([active,{...active,name:"Additional"}],"warning",/Additional/);
+    await check([],"ok",/by default/);
+    await check([{name:"Invalid"}],"unknown",/Cannot verify/);
+    await check([active],"ok",/match paper/);
+    assert.equal(configWrites,0);
+    console.log("PASS live comparison, mismatches, fallback, invalid configuration and read-only checks");
     const id = versions.versions[0].id;
     await page.selectOption("#cfgVerSel",id);
     await page.selectOption("#paperActiveSel",id);

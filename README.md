@@ -116,6 +116,12 @@ average-cost basis, yearly payment, no wash-sale rule — an approximation, **no
 Educational backtesting tool. Past and simulated performance does not predict future results.
 Leveraged/inverse ETFs carry severe decay and loss risk. **Not investment advice.**
 
+## Check live alerts against paper trading
+
+The current signal panel checks the connected Worker's active paper strategy against its enabled live alerts on connection, after configuration changes, when returning to the tab or reconnecting, and every five minutes while visible. **Check alerts** refreshes the comparison immediately. The detector only reads configuration. It never places orders or changes alert selections.
+
+The dashboard flags a different strategy name, extra enabled strategies, or different parameters, including changes under the same name. An empty enabled list follows the Worker's active paper strategy by default. If the connection or configuration cannot be verified, the dashboard reports that separately. A match verifies configuration only. It does not test email or Telegram delivery.
+
 ## Private settings and passkey sign-in
 
 On the hosted dashboard, set your preferences, including **Auto backup to public GitHub** if desired. Click **Create passkey**. If prompted, enter the existing Cloudflare Worker owner token in the password field under Paper Trading and click **Create passkey** again. Complete the device prompt and wait for **Settings saved**. Do this before clearing site data. Keep the owner token in a password manager for enrollment on a replacement device.

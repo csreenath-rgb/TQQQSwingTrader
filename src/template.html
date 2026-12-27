@@ -116,6 +116,9 @@ pre{background:#0f172a;color:#e2e8f0;padding:13px;border-radius:var(--radius-sm)
 details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--accent)}
 .two-col{display:grid;grid-template-columns:1fr 1fr;gap:16px}
 @media (max-width:780px){.two-col{grid-template-columns:1fr}}
+#alignmentStatus[data-level="warning"]{color:var(--red);font-weight:700}
+#alignmentStatus[data-level="ok"]{color:var(--green)}
+#alignmentStatus[data-level="unknown"]{color:var(--amber)}
 </style>
 </head>
 <body>
@@ -144,6 +147,10 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
 
   <!-- LIVE SIGNAL BANNER -->
   <div class="card pad" style="margin-bottom:16px">
+    <div class="btn-row">
+      <span role="status" id="alignmentStatus">Sign in or connect the Worker to verify live alerts.</span>
+      <button class="btn ghost" id="checkAlignment">Check alerts</button>
+    </div>
     <div class="section-title">Current signal &mdash; latest available data <span id="signalAsOf" style="text-transform:none;color:var(--muted)"></span></div>
     <div class="signal-banner">
       <div>
