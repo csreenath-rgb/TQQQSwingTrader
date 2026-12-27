@@ -3,6 +3,7 @@ import { generateRegistrationOptions, generateAuthenticationOptions, verifyRegis
   verifyAuthenticationResponse } from "@simplewebauthn/server";
 import { z } from "zod";
 import { origin, snapshot } from "./preferences";
+import { health } from "./delivery";
 
 type Env = { OWNER: D1Database; ACCESS_TOKEN?: string };
 const rpID = new URL(origin).hostname;
@@ -81,6 +82,7 @@ export async function owner(req: Request, env: Env) {
       return reply({key});
     }
     if (!await session(req,env)) return deny();
+    if (action === "notifications") return reply(await health(db));
     if (action === "logout") {
       await db.prepare("DELETE FROM sessions").run();
       return reply({ok:true});

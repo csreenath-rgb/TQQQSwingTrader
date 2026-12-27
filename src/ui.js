@@ -799,7 +799,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     try { await paperFetch("/config", { method: "POST", body: JSON.stringify({ activeStrategy: { name: a.name, params: a.params } }) }); workerActive = { name: a.name, params: a.params }; workerActiveSince = new Date().toISOString(); setPaperStatus("Active strategy saved to Worker: " + a.name + " — used by the manual button and the scheduled rebalance."); }
     catch (e) { setPaperStatus("Set locally; couldn't reach Worker: " + e.message, true); }
   }
-  let checkAlignment;
+  let checkAlignment, refreshDelivery;
   async function paperFetch(path, opts) {
     if (path === "/config") return checkAlignment(opts ? () => workerRequest(path, opts) : undefined);
     return workerRequest(path, opts);
@@ -1006,11 +1006,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     $("btnPaperExec").onclick = paperExecute;
     $("btnPaperHistory").onclick = paperHistory;
     $("btnPaperDry").onclick = paperDryRun;
-    $("btnPaperNotify").onclick = async () => {
-      setPaperStatus("Sending a test notification from the Worker&hellip;");
-      try { const r = await paperFetch("/notify-test", { method: "POST", body: "{}" }); setPaperStatus("Telegram: <b>" + r.telegram + "</b> &middot; Instant email trigger: <b>" + r.instantEmail + "</b>", /FAILED/.test(r.telegram + r.instantEmail)); }
-      catch (e) { setPaperStatus("Test unavailable: " + e.message + " (deploy the updated Worker: npx wrangler deploy).", true); }
-    };
+    refreshDelivery = StrategyBackup.notifications(paperFetch, () => !!ownerSession());
   }
   // Scheduled rebalancing runs in the Worker (Cloudflare cron, weekdays before the open). Show its log.
   const RUN_LABEL = { "traded": "Traded", "skipped-band": "No trade (within band)", "skipped-cadence": "No trade (not a rebalance day)",
@@ -1055,6 +1051,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   // in this browser), then connect the paper panel so the actual-vs-simulated overlay is visible immediately.
   async function paperBootstrap(keepControls = false) {
     if (!paperCfg.url || (!paperCfg.token && !ownerSession())) return;
+    refreshDelivery();
     try {
       const conf = await paperFetch("/config");
       workerActive = (conf.activeStrategy && conf.activeStrategy.params) ? conf.activeStrategy : null;

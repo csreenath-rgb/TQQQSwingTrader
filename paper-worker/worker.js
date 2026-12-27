@@ -1,5 +1,6 @@
 import { dispatch } from "../backup/worker.ts";
 import { owner, session } from "../owner/worker.ts";
+import { record, receipts } from "../owner/delivery.ts";
 import { planRebalance } from "./rebalance.mjs";
 import { ENGINE_DEFAULTS, etDate, parseYahoo, buildSeries, seriesFromDataset, computeTarget, toTargets, cadenceDue, bandFor, closeWindow, isSameDay, patchToday } from "./signal.mjs";
 const cors = o => ({ "Access-Control-Allow-Origin": o, "Access-Control-Allow-Methods": "GET,POST,OPTIONS", "Access-Control-Allow-Headers": "content-type,x-access-token,x-dashboard-session", "Access-Control-Max-Age": "86400" });
@@ -80,22 +81,29 @@ async function loadSeries(env, cutoff, expectedLast) {
 }
 
 // ---- notifications --------------------------------------------------------------------------------------
-async function telegram(env, text) {
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return false;
+async function telegram(env, text, id) {
+  let ok = false, detail = "configuration";
   try {
+    if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return false;
     const r = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text }) });
-    return r.ok;
-  } catch (e) { return false; }
+    const reply = await r.json();
+    ok = r.ok && reply.ok === true && !!reply.result?.message_id;
+    detail = ok ? "accepted" : "rejected";
+    return ok;
+  } catch (e) { detail = "connection"; return false; }
+  finally {
+    await record(env.OWNER,{id,channel:"telegram",ok,detail}).catch(()=>console.error("Telegram receipt unavailable"));
+  }
 }
 // Optional: start the GitHub email notifier immediately (manually-dispatched runs aren't subject to the
 // scheduler's delays). Needs secret GH_DISPATCH_TOKEN (fine-grained token, Actions: read & write) + var GH_REPO.
-async function kickEmailNotifier(env) {
+async function kickEmailNotifier(env, test = false) {
   if (!env.GH_DISPATCH_TOKEN || !env.GH_REPO) return false;
   try {
     const r = await fetch(`https://api.github.com/repos/${env.GH_REPO}/actions/workflows/paper-rebalance.yml/dispatches`, {
       method: "POST", headers: { "Authorization": "Bearer " + env.GH_DISPATCH_TOKEN, "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "tqqq-paper-trader", "content-type": "application/json" },
-      body: JSON.stringify({ ref: "main" }) });
-    return r.status === 204;
+      body: JSON.stringify({ ref: "main", inputs:{mode:test?"test":"scheduled"} }) });
+    return r.ok;
   } catch (e) { return false; }
 }
 const fmtTargets = t => (t || []).map(x => x.symbol + " " + Math.round(x.weight * 100) + "%").join(", ");
@@ -141,7 +149,7 @@ export async function autoRebalance(env, opts = {}) {
   } catch (e) { entry.status = "error"; entry.error = String(e.message || e); }
   if (!entry.dry) {
     const notify = entry.status === "traded" || entry.status === "error";
-    if (notify) entry.telegramSent = await telegram(env, describeRun(entry));
+    if (notify) entry.telegramSent = await telegram(env, describeRun(entry), entry.id);
     runs.unshift(entry); await writeRuns(env, runs);
     if (notify) await kickEmailNotifier(env);
   }
@@ -206,7 +214,7 @@ export async function closeRebalance(env, opts = {}) {
   }
   if (!entry.dry) {
     const notify = entry.status === "traded" || entry.status === "error";
-    if (notify) entry.telegramSent = await telegram(env, describeRun(entry));
+    if (notify) entry.telegramSent = await telegram(env, describeRun(entry), entry.id);
     runs.unshift(entry); await writeRuns(env, runs);
     if (notify) await kickEmailNotifier(env);
   }
@@ -293,7 +301,7 @@ export async function signalAlerts(env, opts = {}) {
   }
   if (opts.dry) { result.wouldSend = out.map(m => m.subject); return result; }
   if (result.status !== "error") await kvPut(env, "alertState", st);
-  for (const m of out) { m.id = now.toISOString() + "#" + log.length + out.indexOf(m); m.session = today; m.notified = false; m.telegramSent = await telegram(env, m.body); }
+  for (const m of out) { m.id = now.toISOString() + "#" + log.length + out.indexOf(m); m.session = today; m.notified = false; m.telegramSent = await telegram(env, m.body, m.id); }
   if (out.length) { await writeAlerts(env, out.concat(log)); await kickEmailNotifier(env); }
   result.sent = out.map(m => ({ subject: m.subject, telegram: m.telegramSent }));
   return result;
@@ -338,13 +346,14 @@ export default {
       }
       if (url.pathname === "/runs" || url.pathname === "/alerts") {   // logs; POST {ack:[ids]} marks entries emailed
         const isRuns = url.pathname === "/runs";
-        const list = isRuns ? await readRuns(env) : await readAlerts(env);
+        const list = JSON.parse(await env.CONFIG.get(isRuns ? "runs" : "alerts") || "[]");
         if (req.method === "POST") {
           const ids = new Set(((await req.json()) || {}).ack || []);
           list.forEach(r => { if (ids.has(r.id)) r.notified = true; });
           await (isRuns ? writeRuns(env, list) : writeAlerts(env, list));
           return json({ ok: true }, 200, o);
         }
+        await receipts(env.OWNER,list);
         return json(isRuns ? { runs: list } : { alerts: list }, 200, o);
       }
       if (url.pathname === "/run-now" && req.method === "POST") {   // defaults to a DRY run (computes, places nothing)
@@ -357,11 +366,13 @@ export default {
         const b = await req.json().catch(() => ({}));
         return json(await signalAlerts(env, { dry: b.dry !== false, force: !!b.force, trigger: "manual" }), 200, o);
       }
-      if (url.pathname === "/notify-test" && req.method === "POST") {   // checks the optional notification secrets
-        const tg = await telegram(env, "Test message from your TQQQ paper-trading Worker — Telegram notifications are working.");
-        const gh = await kickEmailNotifier(env);
-        return json({ telegram: tg ? "sent" : (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID ? "FAILED (check the token/chat id)" : "not configured"),
-                      instantEmail: gh ? "notifier started on GitHub" : (env.GH_DISPATCH_TOKEN ? "FAILED (check the token's Actions permission)" : "not configured") }, 200, o);
+      if (url.pathname === "/notification-receipt" && req.method === "POST") {
+        if (!env.ACCESS_TOKEN || req.headers.get("x-access-token") !== env.ACCESS_TOKEN) return json({error:"Forbidden"},403,o);
+        await record(env.OWNER,await req.json());
+        return json({ok:true},200,o);
+      }
+      if (url.pathname === "/notify-test" && req.method === "POST") {
+        return await kickEmailNotifier(env,true) ? json({queued:true},202,o) : json({error:"Test dispatch failed"},502,o);
       }
       if (url.pathname === "/fills") {   // every fill since `since` (oldest first), for the FIFO tax estimate
         const since = /^\d{4}-\d{2}-\d{2}$/.test(url.searchParams.get("since") || "") ? url.searchParams.get("since") : etDate(Date.now() - 400 * 864e5);

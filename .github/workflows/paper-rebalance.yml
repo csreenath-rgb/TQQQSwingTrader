@@ -7,6 +7,12 @@ on:
   schedule:
     - cron: "30 16,22 * * 1-5"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Test modes never process queued notifications or place orders
+        type: choice
+        options: [test, email-test, telegram-test, scheduled]
+        default: test
 
 permissions:
   contents: read
@@ -23,8 +29,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Email new paper trades / errors from the Worker's run log
+      - name: Deliver notifications and verify provider responses
         env:
+          NOTIFY_MODE: ${{ inputs.mode || 'scheduled' }}
           PAPER_WORKER_URL: ${{ secrets.PAPER_WORKER_URL }}
           PAPER_ACCESS_TOKEN: ${{ secrets.PAPER_ACCESS_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}

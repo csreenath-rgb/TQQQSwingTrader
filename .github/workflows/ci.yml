@@ -33,6 +33,7 @@ jobs:
       - name: Build dashboard
         run: node build.js
       - run: npm run test:backup
+      - run: python -m unittest discover -s test -p "test_notify.py"
       - name: Test passkey recovery in isolated Chrome
         run: node test/owner.mjs
       - name: Run test suite (engine + UI + alert script)

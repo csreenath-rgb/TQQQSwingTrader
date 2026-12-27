@@ -119,6 +119,8 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
 #alignmentStatus[data-level="warning"]{color:var(--red);font-weight:700}
 #alignmentStatus[data-level="ok"]{color:var(--green)}
 #alignmentStatus[data-level="unknown"]{color:var(--amber)}
+#deliveryStatus [data-level="warning"]{color:var(--red);font-weight:700}
+#deliveryStatus [data-level="ok"]{color:var(--green)}
 </style>
 </head>
 <body>
@@ -246,6 +248,9 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
       <div class="card pad">
         <div class="section-title">Live rebalance alerts (Telegram + email, from your Cloudflare Worker after each close)</div>
         <div id="alertsHost"></div>
+        <div class="btn-row"><b>Notification health</b><button id="refreshDelivery" class="btn ghost">Refresh delivery</button></div>
+        <div id="deliveryStatus" role="status">Sign in to check email and Telegram.</div>
+        <div id="deliveryTest" class="hint" role="status"></div>
       </div>
 
       <!-- PAPER TRADING -->

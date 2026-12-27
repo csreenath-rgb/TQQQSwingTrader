@@ -39,64 +39,72 @@ def describe(r):
     subject = ("[Paper] Rebalance executed - " if traded else "[Paper] Auto-rebalance ERROR - ") + str(r.get("strategy", "?")) + " (" + str(r.get("session")) + ")"
     return subject, "\n".join(lines)
 
+def deliver(event, subject, body, channels=("telegram", "email"), test=False):
+    failed = False
+    for channel in channels:
+        if event.get(channel+"Sent"):
+            continue
+        try:
+            detail = cs.telegram_receipt(body) if channel == "telegram" else cs.email_receipt(subject, body, verify=test)
+        except Exception as exc:
+            print(channel, "delivery exception", type(exc).__name__)
+            detail = "connection"
+        ok = detail in ("accepted", "inbox")
+        print(channel, detail)
+        try:
+            receipt = call("/notification-receipt", {"id":event["id"], "channel":channel, "ok":ok, "detail":detail})
+            if receipt.get("ok") is not True:
+                raise RuntimeError("Missing receipt acknowledgment")
+        except Exception as exc:
+            print(channel, "receipt failed", type(exc).__name__)
+            failed = True
+        if not ok:
+            failed = True
+    return not failed
+
+
+def test_only(mode):
+    # No reads from the trading account, execution routes, pending queues or signal state.
+    active = call("/config")["activeStrategy"]
+    p = active["params"]
+    date, tw, signals = cs.evaluate(p, *cs.fetch_data(os.path.join(HERE, "../data/signal_tail.json")))
+    ref = "test-" + os.environ.get("GITHUB_RUN_ID", str(int(dt.datetime.now().timestamp())))
+    subject = "[TEST ONLY] " + ref + " - " + active["name"]
+    target = " | ".join(f"{label} {tw[key]*100:.2f}%" for key,label in
+        (("tqqq","TQQQ"), ("sqqq","SQQQ"), ("tlt","TLT"), ("jepq",p["anchorKey"].upper())))
+    body = (f"{subject}\nNotification check only. No orders.\nAs of {date} close\n"
+            f"{tw['state']} | Hedge score {tw['h']:.2f}\n{target}\n{signals}")
+    print("Notification-only test", ref, date)
+    channels = {"test":("telegram","email"), "email-test":("email",), "telegram-test":("telegram",)}
+    return deliver({"id":ref}, subject, body, channels[mode], test=True)
+
+
 def main():
-    if not os.environ.get("PAPER_WORKER_URL"):
-        print("PAPER_WORKER_URL not set - nothing to do."); return
-    try:
-        runs = call("/runs").get("runs", [])
-    except urllib.error.HTTPError as e:
-        print(f"Worker /runs failed: HTTP {e.code} {e.read().decode('utf-8','replace')[:300]}")
-        if e.code == 404: print("  The Worker is still the old version - deploy it: cd paper-worker && npx wrangler deploy")
-        sys.exit(1)
-    except Exception as e:
-        print("Worker unreachable:", e); sys.exit(1)
-
-    todo = [r for r in runs if not r.get("notified") and not r.get("dry") and r.get("status") in ("traded", "error")]
-    acked = []
-    for r in reversed(todo):   # oldest first
-        subject, body = describe(r)
-        print(body, "\n")
-        try:
-            if not cs.send_email(subject, body): raise RuntimeError("email not sent")
-            if not r.get("telegramSent"): cs.send_telegram(body)
-            acked.append(r["id"])
-        except Exception as e:
-            print("[notify] failed (will retry next run):", e)
-    if acked:
-        call("/runs", {"ack": acked}); print(f"Notified {len(acked)} run(s).")
-    else:
-        print(f"No new trades or errors to report ({len(runs)} run(s) in the Worker log).")
-
-    # Signal alerts (computed after the close by the Worker; Telegram already sent instantly if configured).
-    try:
-        alerts = call("/alerts").get("alerts", [])
-    except Exception as e:
-        alerts = []; print("Worker /alerts unavailable:", e)
-    aacked = []
-    for a in reversed([a for a in alerts if not a.get("notified")]):
-        print(a.get("subject", ""), "\n", a.get("body", ""), "\n")
-        try:
-            if not cs.send_email(a.get("subject", "[Strategy] Alert"), a.get("body", "")): raise RuntimeError("email not sent")
-            if not a.get("telegramSent"): cs.send_telegram(a.get("body", ""))
-            aacked.append(a["id"])
-        except Exception as e:
-            print("[notify] alert email failed (will retry next run):", e)
-    if aacked:
-        call("/alerts", {"ack": aacked}); print(f"Emailed {len(aacked)} signal alert(s).")
-
-    # Staleness alarm: the Worker logs every weekday it evaluates (trade, band/cadence skip, or error).
-    sessions = sorted({r.get("session") for r in runs if not r.get("dry") and r.get("session")})
+    mode = os.environ.get("NOTIFY_MODE", "scheduled")
+    if mode != "scheduled":
+        if not test_only(mode):
+            raise SystemExit("Test delivery or receipt failed")
+        return
+    runs = call("/runs")["runs"]
+    alerts = call("/alerts")["alerts"]
+    failed = False
+    for r in reversed(runs):
+        if not r.get("notified") and not r.get("dry") and r.get("status") in ("traded","error"):
+            if not deliver(r, *describe(r)):
+                failed = True
+    for a in reversed(alerts):
+        if not a.get("notified"):
+            if not deliver(a, a["subject"], a["body"]):
+                failed = True
+    sessions = sorted({r["session"] for r in runs if not r.get("dry") and r.get("session")})
     today = dt.date.today()
-    if today.weekday() < 5:
-        last = dt.date.fromisoformat(sessions[-1]) if sessions else None
-        if last is None:
-            print("The Worker has no scheduled runs logged yet (normal right after deploying it).")
-        elif (today - last).days > 4:
-            msg = (f"PAPER AUTOMATION ALARM: the Worker has not logged a scheduled run since {last or 'ever'}. "
-                   "Check the Cloudflare Worker cron triggers (paper-worker/wrangler.toml) and its logs.")
-            print(msg)
-            try: cs.send_email("[Paper] Automation has gone quiet", msg); cs.send_telegram(msg)
-            except Exception as e: print("[alarm] notify failed:", e)
+    if today.weekday() < 5 and sessions and (today - dt.date.fromisoformat(sessions[-1])).days > 4:
+        text = f"Paper automation has not logged a scheduled run since {sessions[-1]}. Check the Worker schedule."
+        if not deliver({"id":"alarm-"+today.isoformat()}, "[Paper] Automation has gone quiet", text):
+            failed = True
+    if failed:
+        raise SystemExit("Notification delivery incomplete. Check channel receipts.")
+
 
 if __name__ == "__main__":
     main()

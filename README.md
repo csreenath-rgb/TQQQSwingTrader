@@ -116,6 +116,16 @@ average-cost basis, yearly payment, no wash-sale rule — an approximation, **no
 Educational backtesting tool. Past and simulated performance does not predict future results.
 Leveraged/inverse ETFs carry severe decay and loss risk. **Not investment advice.**
 
+## Notification health and safe delivery tests
+
+Sign in and open **Notification health** under Live rebalance alerts. Each channel shows its latest recorded attempt, local time, and last success after a failure. The panel refreshes every five minutes while visible and on return to the tab. **Refresh delivery** checks immediately. Only an authenticated owner session can read the panel. The Cloudflare database stores delivery status and event identifiers without message bodies or recipient addresses.
+
+**Send test notification** in Paper trading queues a test of both channels using the active Worker strategy and the latest repository price snapshot. In GitHub Actions, **Paper rebalance notifier** also offers **email-test** and **telegram-test**. These three test modes skip the production queues and never call a trading endpoint. **Scheduled** mode processes pending notifications. A failed channel or missing receipt fails the job. Successfully recorded channels are skipped on subsequent scheduled retries for that event.
+
+**Provider accepted** means the provider acknowledged the message. **Inbox verified** requires finding the exact test Message-ID in the configured Gmail inbox when the sender is also the sole recipient. Neither confirms that a person read the message. A queue acknowledgement alone does not verify delivery.
+
+For Gmail, store the full sender address in the GitHub Actions secret `SMTP_USER` and its Google app password in `SMTP_PASS`. Replace rejected credentials in GitHub Secrets and run **email-test**. Keep credentials out of source control. Deploy the additive tables in `owner/schema.sql` before updating the Worker.
+
 ## Check live alerts against paper trading
 
 The current signal panel checks the connected Worker's active paper strategy against its enabled live alerts on connection, after configuration changes, when returning to the tab or reconnecting, and every five minutes while visible. **Check alerts** refreshes the comparison immediately. The detector only reads configuration. It never places orders or changes alert selections.

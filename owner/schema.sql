@@ -12,3 +12,8 @@ CREATE TABLE IF NOT EXISTS preferences (
   owner INTEGER PRIMARY KEY CHECK(owner = 1), revision INTEGER NOT NULL, body TEXT NOT NULL
 );
 INSERT OR IGNORE INTO preferences VALUES (1, 0, 'null');
+CREATE TABLE IF NOT EXISTS notification_receipts (
+  id TEXT NOT NULL, channel TEXT NOT NULL, ok INTEGER NOT NULL,
+  detail TEXT NOT NULL, timestamp INTEGER NOT NULL, PRIMARY KEY(id,channel)
+);
+CREATE INDEX IF NOT EXISTS notification_time ON notification_receipts(channel,timestamp);

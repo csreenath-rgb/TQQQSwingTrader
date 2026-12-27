@@ -1,6 +1,7 @@
 import { z } from "zod";
 export { ownerPanel } from "../owner/browser";
 export { monitor } from "../owner/alignment";
+export { notifications } from "../owner/notificationPanel";
 export { worker } from "../owner/preferences";
 import { endpoint, fileSchema, sha, versionsSchema, type Versions } from "./schema";
 

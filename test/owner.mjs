@@ -9,7 +9,7 @@ const origin = new URL(site).origin;
 const worker = "https://tqqq-paper-trader.csreenath-rgb.workers.dev";
 const html = readFileSync(process.env.TEST_DASHBOARD || "index.html","utf8");
 const script = buildSync({entryPoints:["paper-worker/worker.js"],format:"esm",bundle:true,write:false}).outputFiles[0].text;
-const mf = new Miniflare({modules:true,script,compatibilityDate:"2024-11-01",d1Databases:["OWNER"],
+const mf = new Miniflare({modules:true,script,compatibilityDate:"2024-11-01",d1Databases:["OWNER"],kvNamespaces:["CONFIG"],
   bindings:{ACCESS_TOKEN:"test-only",ALLOW_ORIGIN:"*"},outboundService:()=>new Response("blocked",{status:403})});
 let browser;
 try {
@@ -19,6 +19,19 @@ try {
     headers:{origin:from,"content-type":"application/json","x-dashboard-session":session},body:JSON.stringify(body)});
   assert.equal((await call("/owner/enroll-options")).status,403);
   assert.equal((await call("/owner/read")).status,403);
+  assert.equal((await call("/owner/notifications")).status,403);
+  assert.equal((await call("/notification-receipt")).status,403);
+  const receipt = async (channel,ok,detail) => {
+    const r=await mf.dispatchFetch(worker+"/notification-receipt",{method:"POST",headers:{"x-access-token":"test-only"},
+      body:JSON.stringify({id:"test-receipt",channel,ok,detail})});
+    assert.equal(r.status,200);
+  };
+  await receipt("telegram",true,"accepted");
+  await receipt("email",false,"authentication");
+  const kv=await mf.getKVNamespace("CONFIG");
+  await kv.put("runs",JSON.stringify([{id:"test-receipt",notified:false}]));
+  const readRun=async()=> (await (await mf.dispatchFetch(worker+"/runs",{headers:{"x-access-token":"test-only"}})).json()).runs[0];
+  assert.deepEqual(await readRun(),{id:"test-receipt",notified:false,telegramSent:true});
   browser = await chromium.launch({channel:"chrome",headless:true});
   const page = await browser.newPage();
   const cdp = await page.context().newCDPSession(page);
@@ -70,6 +83,13 @@ try {
   await page.fill("#paperToken","test-only");
   await page.click("#ownerEnroll");
   await status("Settings saved");
+  await page.locator("#deliveryStatus").getByText(/Authentication failed/).waitFor({timeout:5000});
+  assert.match(await page.textContent("#deliveryStatus"),/Telegram.*Provider accepted/);
+  await receipt("email",true,"inbox");
+  assert.equal((await readRun()).notified,true);
+  await page.click("#refreshDelivery");
+  await page.locator("#deliveryStatus").getByText(/Inbox verified/).waitFor({timeout:5000});
+  console.log("PASS owner-only delivery health, independent receipts and recovery");
   assert.equal(writes,1);
   assert(!JSON.stringify(stored).includes("test-only"));
   assert.equal(await page.inputValue("#paperToken"),"");

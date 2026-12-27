@@ -133,28 +133,107 @@ def pctw(w,alab):
     parts=[("TQQQ",w["tqqq"]),("SQQQ",w["sqqq"]),("TLT",w["tlt"]),(alab,w["jepq"])]
     return " | ".join(f"{n} {round(v*100)}%" for n,v in parts if v>0.001)
 
-def send_telegram(text):
-    tok=os.environ.get("TELEGRAM_BOT_TOKEN"); chat=os.environ.get("TELEGRAM_CHAT_ID")
-    if not tok or not chat: print("[telegram] secrets not set — skipping"); return False
-    url=f"https://api.telegram.org/bot{tok}/sendMessage"
-    data=urllib.parse.urlencode({"chat_id":chat,"text":text}).encode()
+def telegram_receipt(text):
+    tok = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not tok or not chat:
+        return "configuration"
+    payload = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
     try:
-        with urllib.request.urlopen(urllib.request.Request(url,data=data),timeout=30) as r:
-            ok=json.load(r).get("ok",False)
-        print("[telegram]","sent" if ok else "failed"); return ok
-    except Exception as e: print("[telegram] error:",e); return False
+        with urllib.request.urlopen("https://api.telegram.org/bot"+tok+"/sendMessage", data=payload, timeout=30) as response:
+            reply = json.load(response)
+        message = reply["result"]
+        if reply.get("ok") is not True or not message.get("message_id") or message.get("text") != text:
+            return "rejected"
+        if chat.lstrip("-").isdigit() and str(message["chat"]["id"]) != chat:
+            return "rejected"
+        print("Telegram confirmed message", message["message_id"])
+        return "accepted"
+    except urllib.error.HTTPError:
+        return "rejected"
+    except Exception:
+        return "connection"
 
-def send_email(subject,body):
-    host=os.environ.get("SMTP_HOST","").strip() or "smtp.gmail.com"; port=int(os.environ.get("SMTP_PORT","").strip() or "587")
-    user=os.environ.get("SMTP_USER"); pw=os.environ.get("SMTP_PASS"); to=os.environ.get("ALERT_TO")
-    if not user or not pw or not to: print("[email] secrets not set — skipping"); return False
-    msg=MIMEText(body); msg["Subject"]=subject; msg["From"]=user; msg["To"]=to
+
+def inbox_match(user, password, message_id):
+    import imaplib
     try:
-        with smtplib.SMTP(host,port,timeout=30) as s:
-            s.starttls(context=ssl.create_default_context()); s.login(user,pw)
-            s.sendmail(user,[a.strip() for a in to.split(",")],msg.as_string())
-        print("[email] sent to",to); return True
-    except Exception as e: print("[email] error:",e); return False
+        with imaplib.IMAP4_SSL("imap.gmail.com", timeout=20) as box:
+            box.login(user, password)
+            box.select("INBOX", readonly=True)
+            for attempt in range(5):
+                if attempt:
+                    time.sleep(3)
+                status, hits = box.search(None, "HEADER", "Message-ID", '"' + message_id + '"')
+                if status == "OK" and hits[0]:
+                    return True
+    except Exception:
+        print("Inbox confirmation unavailable")
+    return False
+
+
+def email_receipt(subject, body, verify=False):
+    from email.utils import make_msgid
+    host = os.environ.get("SMTP_HOST", "").strip() or "smtp.gmail.com"
+    gmail = host.lower() == "smtp.gmail.com"
+    port = int(os.environ.get("SMTP_PORT", "").strip() or (465 if gmail else 587))
+    user = os.environ.get("SMTP_USER", "").strip()
+    password = os.environ.get("SMTP_PASS", "")
+    if gmail:
+        password = "".join(password.split())
+    recipients = [x.strip() for x in os.environ.get("ALERT_TO", "").split(",") if x.strip()]
+    if not user or not password or not recipients:
+        return "configuration"
+    msg = MIMEText(body)
+    msg["Subject"], msg["From"], msg["To"] = subject, user, ", ".join(recipients)
+    msg["Message-ID"] = make_msgid(domain=user.split("@")[-1])
+    context = ssl.create_default_context()
+    server = None
+    try:
+        if port == 465:
+            server = smtplib.SMTP_SSL(host, port, timeout=30, context=context)
+        else:
+            server = smtplib.SMTP(host, port, timeout=30)
+            server.starttls(context=context)
+        if gmail:
+            # One TLS-protected login. Avoid masking a Gmail 535 with a second login attempt.
+            server.ehlo()
+            server.auth("PLAIN", lambda challenge=None: "\0"+user+"\0"+password)
+        else:
+            server.login(user, password)
+        if server.sendmail(user, recipients, msg.as_string()):
+            return "partial"
+    except smtplib.SMTPAuthenticationError as exc:
+        print("SMTP authentication rejected", exc.smtp_code)
+        return "authentication"
+    except (smtplib.SMTPRecipientsRefused, smtplib.SMTPResponseException):
+        return "rejected"
+    except Exception:
+        return "connection"
+    finally:
+        if server:
+            server.close()
+    print("SMTP accepted all recipients")
+    if verify and gmail and [x.lower() for x in recipients] == [user.lower()]:
+        if inbox_match(user, password, msg["Message-ID"]):
+            print("Recipient inbox exact Message-ID confirmed")
+            return "inbox"
+    return "accepted"
+
+
+def send_email(subject, body):
+    return email_receipt(subject, body) in ("accepted", "inbox")
+
+
+def send_telegram(body):
+    return telegram_receipt(body) == "accepted"
+
+
+def deliver_manual(subject, body):
+    email = send_email(subject, body)
+    telegram = send_telegram(body)
+    if not (email and telegram):
+        raise RuntimeError(f"Delivery incomplete: email={email}, telegram={telegram}")
 
 def fetch_worker_config():
     """Read dashboard-selected config from the Cloudflare Worker (KV). Optional; browser UA avoids Cloudflare bot block."""
@@ -207,7 +286,9 @@ def load_strategies():
 
 def fetch_data(data_file):
     if data_file:
-        d = json.load(open(data_file)); dates = d["dates"]
+        with open(data_file, encoding="utf-8") as source:
+            d = json.load(source)
+        dates = d["dates"]
         return dates, d["tqqq"], d["vix"], d["tqqq_high"], d["tqqq_low"], d["tqqq_close"]
     T = yahoo("TQQQ", ohlc=True); V = yahoo("^VIX")
     dates = sorted(x for x in T["adj"] if x in V["adj"] and x in T["high"])
@@ -246,7 +327,7 @@ def main():
         names = ", ".join(s["name"] for s in strategies)
         cbody = chr(10).join(["ALERT SETTINGS CHANGED", "Now monitoring %d strategy(ies):" % len(strategies), "  " + names, "", "Detected at the scheduled check.", "Educational tool, not investment advice."])
         print("[config-change] settings changed since last run - notifying")
-        send_telegram(cbody); send_email("[Strategy] Alert settings changed", cbody)
+        deliver_manual("[Strategy] Alert settings changed", cbody)
     state["alertConfigSig"] = sig
     print(f"Evaluating {len(strategies)} strategy(ies): " + ", ".join(s["name"] for s in strategies))
     for s in strategies:
@@ -275,7 +356,7 @@ def main():
                     f"Anchor sleeve = {alab}. {cadence}\n"
                     f"Educational tool, not investment advice.")
             if dry: print("\n--- DRY RUN, would send ---\n"+subject+"\n\n"+body+"\n")
-            else: send_telegram(body); send_email(subject,body)
+            else: deliver_manual(subject,body)
         else:
             print("   no change — no alert sent")
         sstate[name] = {"asof": asof, "state": head, "score": round(tw["h"],4), "target": tgt,
