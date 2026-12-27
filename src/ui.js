@@ -616,6 +616,13 @@
       let s = JSON.parse(localStorage.getItem("lrs_state_v4"));
       let migrated = false;
       if (!s) { for (const k of ["lrs_state_v3", "lrs_state_v2"]) { const o = JSON.parse(localStorage.getItem(k)); if (o && (o.params || (o.versions && o.versions.length))) { s = o; migrated = true; break; } } }
+      if (!s) {
+        const seed = /*__VERSIONS__*/[];
+        if (seed.length) {
+          s = { versions: seed.map(v => ({ ...v, params: { ...DEFAULTS, ...v.params } })) };
+          migrated = true;
+        }
+      }
       if (s) {
         if (s.params) params = { ...DEFAULTS, ...s.params };
         prevAnchor = params.anchorKey; versions = s.versions || []; compare = s.compare || compare; editingVersionId = s.editingVersionId || null;

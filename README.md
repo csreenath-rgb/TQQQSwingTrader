@@ -115,3 +115,9 @@ average-cost basis, yearly payment, no wash-sale rule — an approximation, **no
 
 Educational backtesting tool. Past and simulated performance does not predict future results.
 Leveraged/inverse ETFs carry severe decay and loss risk. **Not investment advice.**
+
+## Restore saved versions after clearing browser data
+
+Replace `data/versions.json` with the dashboard's **Export all (.json)** download named `strategy_versions.json`. Keep only the top-level `versions` list if you want to omit current settings and the export date. Review the contents before publishing because visitors can read the bundled versions. Run `node build.js` for local use. Commit the seed and rebuild the hosted dashboard to publish changes.
+
+The dashboard copies the seed once when no current or older saved state exists. Local edits and deletions, including an empty saved list, take priority. To update the recovery copy, repeat the export and rebuild. Browser edits never update the repository automatically.
