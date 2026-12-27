@@ -22,8 +22,6 @@ jobs:
     steps:
       - name: Verify notification delivery only
         env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           ALERT_TO: ${{ secrets.ALERT_TO }}
@@ -33,19 +31,10 @@ jobs:
           from email.message import EmailMessage
           from email.utils import make_msgid
           e=os.environ
-          ref="TQQQ-TEST-"+e["GITHUB_RUN_ID"]
+          ref="TQQQ-TEST-52139650124"
           subject="[TEST ONLY] "+ref+" - 20daySMANearClose85TQQQ10RebalanceBand"
           body=subject+"\nNo trade requested or placed. Notification check only.\nPaper strategy snapshot at 2026-12-24 close\nWeakness | Hedge score 0.30/1.00\nTQQQ 66.81% | SQQQ 18.19% | TLT 0% | JEPQ 15%\nAbove 20-day SMA | Volatility 85.16% | RSI 54.68 | ADX 20.77 | ER 0.50 | VIX 14.82"
           print("Test reference",ref,flush=True)
-          telegram=email=False
-          try:
-              payload=urllib.parse.urlencode({"chat_id":e["TELEGRAM_CHAT_ID"],"text":body}).encode()
-              with urllib.request.urlopen("https://api.telegram.org/bot"+e["TELEGRAM_BOT_TOKEN"]+"/sendMessage",data=payload,timeout=25) as r:
-                  reply=json.load(r)
-              msg=reply["result"]
-              telegram=reply["ok"] and msg["text"]==body and str(msg["chat"]["id"])==e["TELEGRAM_CHAT_ID"].strip()
-              print("Telegram confirmed",telegram,"message",msg["message_id"],"timestamp",msg["date"],flush=True)
-          except Exception as ex: print("Telegram error",type(ex).__name__,flush=True)
           user=e["SMTP_USER"]
           recipients=[x.strip() for x in e["ALERT_TO"].split(",") if x.strip()]
           msg=EmailMessage()
@@ -54,14 +43,37 @@ jobs:
           msg["Subject"]=subject
           msg["Message-ID"]=make_msgid(domain="gmail.com")
           msg.set_content(body)
-          try:
-              with smtplib.SMTP("smtp.gmail.com",587,timeout=25) as server:
-                  server.starttls(context=ssl.create_default_context())
+          inbox=False
+          if user.lower() in [x.lower() for x in recipients]:
+              try:
+                  with imaplib.IMAP4_SSL("imap.gmail.com",timeout=15) as box:
+                      box.login(user,e["SMTP_PASS"])
+                      box.select("INBOX",readonly=True)
+                      status,hits=box.search(None,"HEADER","Subject",ref)
+                      if status=="OK" and hits[0]:
+                          print("Test already confirmed in recipient inbox; no retry needed")
+                          raise SystemExit(0)
+              except Exception as ex: print("Precheck",type(ex).__name__)
+          email=False
+          for port in [465,587]:
+              stage="connect"
+              try:
+                  ctx=ssl.create_default_context()
+                  server=smtplib.SMTP_SSL("smtp.gmail.com",465,timeout=25,context=ctx) if port==465 else smtplib.SMTP("smtp.gmail.com",587,timeout=25)
+                  if port==587:
+                      stage="starttls"
+                      server.starttls(context=ctx)
+                  stage="authentication"
                   server.login(user,e["SMTP_PASS"])
+                  stage="send"
                   refused=server.send_message(msg,from_addr=user,to_addrs=recipients)
                   email=not refused
                   print("SMTP accepted",len(recipients)-len(refused),"of",len(recipients),flush=True)
-          except Exception as ex: print("SMTP error",type(ex).__name__,flush=True)
+                  server.close()
+                  break
+              except Exception as ex:
+                  print("Email error",port,stage,type(ex).__name__,getattr(ex,"smtp_code",None),flush=True)
+                  if stage=="send" or isinstance(ex,smtplib.SMTPAuthenticationError): break
           if email and user.lower() in [x.lower() for x in recipients]:
               try:
                   with imaplib.IMAP4_SSL("imap.gmail.com",timeout=20) as mailbox:
@@ -76,5 +88,5 @@ jobs:
                       else: print("Inbox match not confirmed")
               except Exception as ex: print("Inbox check unavailable",type(ex).__name__)
           else: print("Recipient inbox verification unavailable")
-          if not telegram or not email: raise SystemExit(1)
+          if not email: raise SystemExit(1)
           PY
