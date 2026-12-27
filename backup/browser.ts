@@ -9,7 +9,7 @@ type App = {
 };
 const revision = z.object({ sha, content: z.string() });
 async function latest() {
-  const result = await fetch(endpoint + "?ref=main", { cache: "no-store", signal: AbortSignal.timeout(15000) });
+  const result = await fetch(endpoint + "?ref=main&check=" + Date.now(), { cache: "no-store", signal: AbortSignal.timeout(15000) });
   if (!result.ok) throw Error("GitHub read failed (" + result.status + ")");
   const file = revision.parse(await result.json());
   const bytes = Uint8Array.from(atob(file.content), c => c.charCodeAt(0));
@@ -55,7 +55,7 @@ export function start(app: App, fresh: boolean) {
       show("Checking GitHub…");
       let remote = await latest();
       if (generation !== changed || stale) return;
-      const local = encode(app.read());
+      const local = mode === "restore" ? "" : encode(app.read());
       const other = encode(remote.versions);
       if (mode === "restore" || state.recovering) {
         if (mode === "restore" && !confirm("Replace all local saved versions with " + remote.versions.length + " from GitHub? Export first to keep a copy.")) {
@@ -74,7 +74,6 @@ export function start(app: App, fresh: boolean) {
         }
         if (!state.enabled && mode === "auto" && state.pending) { show("Local changes only · Automatic backup off"); return; }
         if (!state.pending || (state.base ? state.base !== remote.base && state.sent !== other : state.previous !== other)) return conflict();
-        if (!state.enabled && mode !== "manual") { show("Local changes only. Enable automatic backup or use Back up now."); return; }
         if (!app.connected()) { show("Pending. Connect your Worker and access token in Paper Trading."); return; }
         const body = JSON.stringify({base: remote.base, versions: JSON.parse(local)});
         if (body.length > 60000) { show("Backup too large. Export locally."); return; }
@@ -98,7 +97,7 @@ export function start(app: App, fresh: boolean) {
       state.previous = state.sent = undefined;
       state.pending = generation !== changed;
       save();
-      show("Synced" + (state.last ? " · Last backup " + new Date(state.last).toLocaleString() : "") + (state.enabled ? "" : " · Auto backup off"));
+      show(state.pending ? "Newer changes pending…" : "Synced" + (state.last ? " · Last backup " + new Date(state.last).toLocaleString() : "") + (state.enabled ? "" : " · Auto backup off"));
     } catch (error) {
       if (error instanceof z.ZodError) show("Invalid strategy data. Check names and settings. No changes sent.");
       else {
@@ -133,6 +132,7 @@ export function start(app: App, fresh: boolean) {
     retry: () => sync(),
     stale: () => stale,
     change() {
+      if (stale) { show("Another tab changed saved versions. Reload before editing."); return; }
       if (!state.pending) {
         const old = versionsSchema.safeParse(JSON.parse(prior));
         state.previous = old.success ? JSON.stringify(old.data) : undefined;
