@@ -1,0 +1,118 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { buildSync } from "esbuild";
+import { Miniflare } from "miniflare";
+import { chromium } from "playwright-core";
+
+const site = "https://csreenath-rgb.github.io/TQQQSwingTrader/";
+const origin = new URL(site).origin;
+const worker = "https://tqqq-paper-trader.csreenath-rgb.workers.dev";
+const html = readFileSync(process.env.TEST_DASHBOARD || "index.html","utf8");
+const script = buildSync({entryPoints:["paper-worker/worker.js"],format:"esm",bundle:true,write:false}).outputFiles[0].text;
+const mf = new Miniflare({modules:true,script,compatibilityDate:"2024-11-01",d1Databases:["OWNER"],
+  bindings:{ACCESS_TOKEN:"test-only",ALLOW_ORIGIN:"*"},outboundService:()=>new Response("blocked",{status:403})});
+let browser;
+try {
+  const db = await mf.getD1Database("OWNER");
+  for (const sql of readFileSync("owner/schema.sql","utf8").split(";")) if (sql.trim()) await db.prepare(sql).run();
+  const call = (action,session="",body={},from=origin) => mf.dispatchFetch(worker+action,{method:"POST",
+    headers:{origin:from,"content-type":"application/json","x-dashboard-session":session},body:JSON.stringify(body)});
+  assert.equal((await call("/owner/enroll-options")).status,403);
+  assert.equal((await call("/owner/read")).status,403);
+  browser = await chromium.launch({channel:"chrome",headless:true});
+  const page = await browser.newPage();
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("WebAuthn.enable");
+  await cdp.send("WebAuthn.addVirtualAuthenticator",{options:{
+    protocol:"ctap2",transport:"internal",hasResidentKey:true,hasUserVerification:true,
+    isUserVerified:true,automaticPresenceSimulation:true
+  }});
+  let proof, lastSession, writes = 0, stored, backups = 0, configWrites = 0;
+  const versions = JSON.parse(readFileSync("data/versions.json"));
+  const errors = [];
+  page.on("pageerror",e=>errors.push(e.message));
+  page.on("dialog",d=>d.type()==="prompt" ? d.accept("Test automatic backup") : d.accept());
+  await page.addInitScript(()=>{ window.Chart = class {destroy(){} update(){}}; });
+  await page.route("**/*",async route=>{
+    const request = route.request(), url = request.url();
+    if (url === site) return route.fulfill({contentType:"text/html",body:html});
+    if (url.startsWith("https://api.github.com/")) return route.fulfill({headers:{"access-control-allow-origin":"*"},
+      json:{sha:String(backups+1).padStart(40,"0"),content:Buffer.from(JSON.stringify(versions)).toString("base64")}});
+    if (!url.startsWith(worker+"/")) return route.abort();
+    const path = new URL(url).pathname;
+    const headers = {...request.headers(),origin};
+    const body = request.postData() || undefined;
+    const session = headers["x-dashboard-session"];
+    if (session) lastSession = session;
+    if (path === "/owner/login") proof = JSON.parse(body);
+    if (path === "/owner/save") { stored = JSON.parse(body); writes++; }
+    if (["/account","/config","/runs","/strategy-backup"].includes(path)) {
+      if (path === "/config" && request.method() === "POST") configWrites++;
+      assert.equal((await call("/owner/read",session)).status,200);
+      if (path === "/strategy-backup") { backups++; versions.versions=JSON.parse(body).versions; }
+      return route.fulfill({headers:{"access-control-allow-origin":"*"},json:{}});
+    }
+    const response = await mf.dispatchFetch(url,{method:request.method(),headers,body});
+    if (!response.ok) console.log(path,response.status);
+    return route.fulfill({status:response.status,headers:{"access-control-allow-origin":origin,"content-type":"application/json"},body:await response.text()});
+  });
+  const status = async pattern => {
+    try { await page.waitForFunction(p=>new RegExp(p).test(document.getElementById("ownerStatus").textContent),pattern,{timeout:10000}); }
+    catch(e) { console.log(await page.locator("#ownerStatus").textContent(),errors); throw e; }
+  };
+  await page.goto(site);
+  await page.fill("#paperToken","test-only");
+  await page.click("#ownerEnroll");
+  await status("Settings saved");
+  assert.equal(writes,1);
+  assert(!JSON.stringify(stored).includes("test-only"));
+  assert.equal(await page.inputValue("#paperToken"),"");
+  if (versions.versions.length) {
+    const id = versions.versions[0].id;
+    await page.selectOption("#cfgVerSel",id);
+    await page.selectOption("#paperActiveSel",id);
+    await page.uncheck('[data-alert="'+id+'"]');
+  }
+  await page.click("#themeToggle");
+  await page.check("#backupAuto");
+  await page.uncheck("#logScale");
+  await page.click('[data-chart="drawdown"]');
+  await page.uncheck('[data-cmp="qqq"]');
+  await page.waitForTimeout(1200);
+  assert.equal(stored.settings.auto,true);
+  assert.equal(stored.settings.theme,"dark");
+  assert.equal(stored.settings.chart,"drawdown");
+  assert.equal(stored.settings.compare.qqq,false);
+  assert.equal((await call("/owner/read",lastSession,{},"https://invalid.example")).status,403);
+  assert.equal((await call("/owner/save",lastSession,stored)).status,409);
+  const count=writes, configCount=configWrites;
+  await page.evaluate(()=>localStorage.clear());
+  await page.reload();
+  await page.click("#ownerLogin");
+  await status("Settings restored");
+  assert.equal((await call("/owner/login","",proof)).status,403);
+  assert.equal(await page.inputValue("#paperUrl"),worker);
+  if (versions.versions.length) {
+    const id = versions.versions[0].id;
+    assert.equal(await page.inputValue("#cfgVerSel"),id);
+    assert.equal(await page.inputValue("#paperActiveSel"),id);
+    assert(!await page.isChecked('[data-alert="'+id+'"]'));
+  }
+  assert.equal(configWrites,configCount);
+  assert(await page.isChecked("#backupAuto"));
+  assert(!await page.isChecked("#logScale"));
+  assert(!await page.isChecked('[data-cmp="qqq"]'));
+  assert(await page.locator("body.dark").count());
+  assert.equal(writes,count);
+  await page.click("#btnSave");
+  await page.waitForTimeout(1000);
+  assert.equal(backups,1);
+  await page.click("#ownerLogout");
+  await page.waitForTimeout(1000);
+  assert.equal((await call("/owner/read",lastSession)).status,403);
+  assert.deepEqual(errors,[]);
+  console.log("PASS registration, settings, revision conflict, cleanup, login, replay rejection, automatic backup and revocation");
+} finally {
+  await browser?.close();
+  await mf.dispose();
+}

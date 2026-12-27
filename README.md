@@ -116,11 +116,21 @@ average-cost basis, yearly payment, no wash-sale rule — an approximation, **no
 Educational backtesting tool. Past and simulated performance does not predict future results.
 Leveraged/inverse ETFs carry severe decay and loss risk. **Not investment advice.**
 
+## Private settings and passkey sign-in
+
+On the hosted dashboard, set your preferences, including **Auto backup to public GitHub** if desired. Click **Create passkey**. If prompted, enter the existing Cloudflare Worker owner token in the password field under Paper Trading and click **Create passkey** again. Complete the device prompt and wait for **Settings saved**. Do this before clearing site data. Keep the owner token in a password manager for enrollment on a replacement device.
+
+After a cleanup, use **Sign in with passkey**. An eight-hour session connects to the configured Worker. Cloudflare restores control values, theme, chart and scale, comparison, default and editing selections, alerts, paper strategy selection and automatic backup preference. Restoring these choices does not submit orders or write the trading configuration. **Sign out everywhere** revokes all dashboard sessions. It leaves passkeys and local settings intact.
+
+Changes save automatically while signed in. If two devices change preferences, **Restore settings** uses the cloud copy. **Save settings** lets you explicitly replace it. Versions use the separate GitHub backup described below. Private settings exclude Worker credentials and GitHub secrets. Registration requires the existing owner token, which is removed from the saved connection on successful setup.
+
+Deployment uses the Worker database binding `OWNER`, initialized with `owner/schema.sql`. Keep the exact GitHub Pages origin and Worker address in `owner/preferences.ts`. Run `node test/owner.mjs` after a build with Chrome installed for an isolated virtual passkey test. To revoke a lost passkey, remove its entry from the private database's passkeys table and revoke sessions. Register a replacement using the owner token.
+
 ## Restore saved versions after clearing browser data
 
 On a new browser the dashboard loads the embedded seed immediately and checks GitHub for the latest saved versions. Local versions, including intentional deletions, take priority on later visits. **Restore from GitHub** asks before replacing them. Export first if you need both copies.
 
-To enable automatic uploads, connect your existing Worker address and owner token under Paper Trading, then select **Auto backup to public GitHub** beside the saved versions. Repeat after clearing site data. Names and strategy parameters are public, including previous revisions. The backup excludes the Worker token, trading credentials, unsaved controls and local preferences.
+To enable automatic uploads, sign in and select **Auto backup to public GitHub** beside the saved versions. Names and strategy parameters are public, including previous revisions. The backup excludes the Worker token, trading credentials, unsaved controls and local preferences.
 
 Saves, updates, imports and deletions queue the latest list. Wait for **Synced** before clearing site data. Pending edits retry when the dashboard reconnects or reopens. A conflict keeps your local list. Export it first, then restore the remote copy or deliberately replace it with **Back up now**. Backups do not change the Worker's active trading configuration.
 

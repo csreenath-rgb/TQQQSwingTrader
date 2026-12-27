@@ -131,6 +131,16 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
       <div class="sub" style="margin-top:4px" id="envNote"></div>
     </div>
   </header>
+  <section class="card pad" id="ownerPanel" hidden>
+    <div class="btn-row">
+      <button class="btn primary" id="ownerLogin">Sign in with passkey</button>
+      <button class="btn ghost" id="ownerEnroll">Create passkey</button>
+      <button class="btn ghost" id="ownerSave" hidden>Save settings</button>
+      <button class="btn ghost" id="ownerRestore" hidden>Restore settings</button>
+      <button class="btn ghost" id="ownerLogout" hidden>Sign out everywhere</button>
+    </div>
+    <div id="ownerStatus" class="hint" role="status">Sign in to restore your Worker connection and private settings.</div>
+  </section>
 
   <!-- LIVE SIGNAL BANNER -->
   <div class="card pad" style="margin-bottom:16px">
@@ -162,7 +172,7 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
         <button class="btn" id="btnUpdate" style="display:none">Update version</button>
         <button class="btn ghost" id="btnReset">Reset</button>
       </div>
-      <div class="ctl" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--line2)"><label>Default on open <span class="hint">(this browser)</span></label><select id="cfgVerSel"></select></div>
+      <div class="ctl" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--line2)"><label>Default on open</label><select id="cfgVerSel"></select></div>
       <div class="hint" id="runStamp" style="margin-top:8px;min-height:14px"></div>
     </div>
 

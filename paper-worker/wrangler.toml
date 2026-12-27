@@ -37,3 +37,8 @@ crons = ["0,15 13 * * 1-5", "*/5 16-20 * * 1-5", "15,45 21 * * 1-5"]
 [[kv_namespaces]]
 binding = "CONFIG"
 id = "2a84c2602fee4f8faf68afacc9fd7dfb"
+
+[[d1_databases]]
+binding = "OWNER"
+database_name = "tqqq-dashboard-owner"
+database_id = "dcb99e12-59d5-4d6d-8138-13a6a7f7fe7d"

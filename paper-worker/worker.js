@@ -1,7 +1,8 @@
 import { dispatch } from "../backup/worker.ts";
+import { owner, session } from "../owner/worker.ts";
 import { planRebalance } from "./rebalance.mjs";
 import { ENGINE_DEFAULTS, etDate, parseYahoo, buildSeries, seriesFromDataset, computeTarget, toTargets, cadenceDue, bandFor, closeWindow, isSameDay, patchToday } from "./signal.mjs";
-const cors = o => ({ "Access-Control-Allow-Origin": o, "Access-Control-Allow-Methods": "GET,POST,OPTIONS", "Access-Control-Allow-Headers": "content-type,x-access-token", "Access-Control-Max-Age": "86400" });
+const cors = o => ({ "Access-Control-Allow-Origin": o, "Access-Control-Allow-Methods": "GET,POST,OPTIONS", "Access-Control-Allow-Headers": "content-type,x-access-token,x-dashboard-session", "Access-Control-Max-Age": "86400" });
 const json = (obj, status, o) => new Response(JSON.stringify(obj), { status: status || 200, headers: { "content-type": "application/json", ...cors(o) } });
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36";
 async function alpaca(env, path, method = "GET", body) {
@@ -303,11 +304,14 @@ export default {
     const o = env.ALLOW_ORIGIN || "*";
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors(o) });
     const url = new URL(req.url);
+    if (url.pathname.startsWith("/owner/")) return owner(req, env);
+    const signedIn = await session(req, env).catch(() => false);
+    if (req.headers.has("x-dashboard-session") && !signedIn) return json({ error: "Sign in again with your passkey." }, 403, o);
     if (url.pathname === "/strategy-backup") {
-      const status = await dispatch(req, env).catch(() => 502);
+      const status = await dispatch(req, env, signedIn).catch(() => 502);
       return json(status === 202 ? { queued: true } : { error: "Backup request failed (" + status + ")" }, status, o);
     }
-    if (env.ACCESS_TOKEN) { const t = req.headers.get("x-access-token") || url.searchParams.get("token"); if (t !== env.ACCESS_TOKEN) return json({ error: "unauthorized" }, 403, o); }
+    if (!signedIn) { const t = req.headers.get("x-access-token") || url.searchParams.get("token"); if (!env.ACCESS_TOKEN || t !== env.ACCESS_TOKEN) return json({ error: "unauthorized" }, 403, o); }
     try {
       if (url.pathname === "/health") return json({ ok: true, kv: !!env.CONFIG, scheduler: "cloudflare-cron", telegram: !!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID), instantEmail: !!(env.GH_DISPATCH_TOKEN && env.GH_REPO) }, 200, o);
       if (url.pathname === "/config") {

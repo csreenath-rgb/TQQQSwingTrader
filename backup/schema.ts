@@ -3,7 +3,7 @@ import { z } from "zod";
 const number = z.number().finite();
 const word = z.string().regex(/^[a-zA-Z0-9_.-]{1,48}$/);
 const flag = z.boolean();
-const params = z.object({
+export const params = z.object({
   initialCapital: number, startDate: word, endDate: word, enginePct: number,
   anchorKey: word, anchorYield: number, smaWindow: number, volWindow: number,
   volThresh: number, rsiWindow: number, rsiOverheat: number, rsiOversold: number,

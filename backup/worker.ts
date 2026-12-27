@@ -1,8 +1,8 @@
 import { requestSchema } from "./schema";
 
 interface Env { ACCESS_TOKEN?: string; GH_DISPATCH_TOKEN?: string }
-export async function dispatch(req: Request, env: Env): Promise<number> {
-  if (!env.ACCESS_TOKEN || req.headers.get("x-access-token") !== env.ACCESS_TOKEN) return 403;
+export async function dispatch(req: Request, env: Env, signedIn = false): Promise<number> {
+  if (!signedIn && (!env.ACCESS_TOKEN || req.headers.get("x-access-token") !== env.ACCESS_TOKEN)) return 403;
   if (req.method !== "POST") return 405;
   if (!env.GH_DISPATCH_TOKEN) return 503;
   const raw = await req.text();

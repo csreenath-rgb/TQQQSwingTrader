@@ -37,7 +37,7 @@
   let params = structuredClone(DEFAULTS);
   let prevAnchor = params.anchorKey;
   let versions = [];
-  let backup, freshBrowser = false;
+  let backup, ownerPanel, freshBrowser = false;
   let editingVersionId = null;
   let compare = { qqq: true, tqqq: true, ver: {} };
   let chart = null, currentChartType = "equity";
@@ -612,6 +612,7 @@
 
   function persist() {
     if (backup?.stale()) return;
+    ownerPanel?.schedule();
     try { localStorage.setItem("lrs_state_v4", JSON.stringify({ params: readParams(), versions, compare, editingVersionId })); } catch (e) { storageBlocked = true; }
   }
   function restore() {
@@ -774,7 +775,8 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   }
   let paperCfg = { url: "", token: "" }, paperChart = null, workerActive = null, workerActiveSince = null;   // workerActive: the Worker's active strategy (source of truth); workerActiveSince: when it became active
   function loadPaperCfg() { try { const c = JSON.parse(localStorage.getItem("lrs_paper")); if (c) paperCfg = c; } catch (e) {} }
-  function savePaperCfg() { try { localStorage.setItem("lrs_paper", JSON.stringify(paperCfg)); } catch (e) {} }
+  function savePaperCfg() { try { localStorage.setItem("lrs_paper", JSON.stringify({url:paperCfg.url, activeId:paperCfg.activeId})); } catch (e) {} }
+  function ownerSession() { return paperCfg.url === StrategyBackup.worker && ownerPanel?.session(); }
   function targetsForParams(p) {
     const run = buildRun(p); if (run.error) return [];
     const tw = E.targetWeights(D.dates.length - 1, run.bt.ind, D, p);
@@ -799,8 +801,11 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   async function paperFetch(path, opts) {
     if (!paperCfg.url) throw new Error("Set your worker URL first.");
     const o = opts || {}; o.headers = Object.assign({ "content-type": "application/json" }, o.headers || {});
-    if (paperCfg.token) o.headers["x-access-token"] = paperCfg.token;
+    if (ownerSession()) o.headers["x-dashboard-session"] = ownerSession();
+    else if (paperCfg.token) o.headers["x-access-token"] = paperCfg.token;
+    o.redirect = "error";
     const r = await fetch(paperCfg.url.replace(/\/$/, "") + path, o);
+    if (r.status === 403 && o.headers["x-dashboard-session"]) ownerPanel.expired();
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
     return j;
@@ -984,7 +989,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     $("paperHost").innerHTML =
       "<div class='callout'>Executes the strategy's current target allocation on an <b>Alpaca paper</b> account via your own Cloudflare Worker (your keys stay in the worker, never in this page). See <code>paper-worker/README.md</code> to deploy it. Live trading runs on the <b>hosted site</b>; this in-app preview can't reach external services. The Worker also <b>auto-rebalances</b> the active strategy every weekday: before the open for &ldquo;next session's open&rdquo; strategies, or ~15 minutes before the close for &ldquo;same day&rdquo; strategies.</div>" +
       "<div class='ctl'><label>Worker URL</label><input id='paperUrl' placeholder='https://your-worker.workers.dev' style='width:230px'></div>" +
-      "<div class='ctl'><label>Access token <span class='hint'>(optional)</span></label><input id='paperToken' placeholder='if set on the worker' style='width:230px'></div>" +
+      "<div class='ctl'><label>Owner token for enrollment</label><input type='password' autocomplete='off' id='paperToken' placeholder='Only for first setup' style='width:230px'></div>" +
       "<div class='ctl'><label>Active strategy <span class='hint'>(paper &amp; auto-rebalance)</span></label><select id='paperActiveSel' style='width:230px'></select></div>" +
       "<div class='btn-row'><button class='btn' id='btnPaperConnect'>Save &amp; connect</button><button class='btn primary' id='btnPaperExec'>Rebalance paper account to current target</button><button class='btn' id='btnPaperHistory'>Trade history</button><button class='btn ghost' id='btnPaperDry'>Preview scheduled trade (dry run)</button><button class='btn ghost' id='btnPaperNotify'>Send test notification</button></div>" +
       "<div class='nl-status' id='paperStatus'></div><div id='paperResult'></div><div id='paperHistory'></div><div id='paperAccount' style='margin-top:10px'></div><div id='paperRuns' style='margin-top:10px'></div>";
@@ -1042,15 +1047,15 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   }
   // On load: read the Worker's active strategy; open the dashboard on it (unless a "Default on open" was chosen
   // in this browser), then connect the paper panel so the actual-vs-simulated overlay is visible immediately.
-  async function paperBootstrap() {
-    if (!paperCfg.url) return;
+  async function paperBootstrap(keepControls = false) {
+    if (!paperCfg.url || (!paperCfg.token && !ownerSession())) return;
     try {
       const conf = await paperFetch("/config");
       workerActive = (conf.activeStrategy && conf.activeStrategy.params) ? conf.activeStrategy : null;
       workerActiveSince = conf.activeSince || conf.updated || null;   // older Workers only stored "updated"
       renderPaperActiveSel();
       let dv = null; try { dv = localStorage.getItem("lrs_default_version"); } catch (e) {}
-      if (workerActive && !dv) {
+      if (workerActive && !dv && !keepControls && !ownerSession()) {
         params = { ...DEFAULTS, ...structuredClone(workerActive.params), endDate: D.dates[D.dates.length - 1] };
         prevAnchor = params.anchorKey; buildControls(); updateSummary(); run();
         setNL("Opened on your active paper strategy “" + workerActive.name + "” (from your Worker). Choose a “Default on open” to override.");
@@ -1081,10 +1086,9 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     $("logScale").addEventListener("change", () => renderChart(currentChartType));
     document.querySelectorAll("#chartTabs .tab").forEach(t => t.onclick = () => renderChart(t.dataset.chart));
     run();
-    paperBootstrap();
     backup = StrategyBackup.start({
       read: () => versions,
-      connected: () => !!(paperCfg.url && paperCfg.token),
+      connected: () => !!(paperCfg.url && (paperCfg.token || ownerSession())),
       send: body => paperFetch("/strategy-backup", { method: "POST", body, redirect: "error", signal: AbortSignal.timeout(20000) }),
       replace: list => {
         versions = list;
@@ -1094,6 +1098,42 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
         persist(); run();
       }
     }, freshBrowser);
+    ownerPanel = StrategyBackup.ownerPanel({
+      ready: backup.ready,
+      token: () => $("paperToken").value.trim(),
+      read: () => ({
+        params: readParams(), theme: document.body.classList.contains("dark") ? "dark" : "light",
+        auto: $("backupAuto").checked, compare, alerts: alertSel(), editing: editingVersionId || null,
+        active: paperCfg.activeId || null, defaultVersion: localStorage.getItem("lrs_default_version"),
+        logScale: $("logScale").checked, chart: currentChartType
+      }),
+      apply(value) {
+        params = value.params; prevAnchor = params.anchorKey;
+        compare = value.compare;
+        editingVersionId = versions.some(v => v.id === value.editing) ? value.editing : null;
+        $("btnUpdate").style.display = editingVersionId ? "" : "none";
+        $("btnUpdate").textContent = "Update version";
+        if (value.defaultVersion) localStorage.setItem("lrs_default_version", value.defaultVersion);
+        else localStorage.removeItem("lrs_default_version");
+        $("cfgVerSel").value = value.defaultVersion || "__current";
+        saveAlertSel(value.alerts);
+        paperCfg.activeId = value.active;
+        currentChartType = value.chart;
+        $("logScale").checked = value.logScale;
+        backup.setEnabled(value.auto);
+        applyTheme(value.theme === "dark");
+        buildControls(); updateSummary(); persist(); run();
+      },
+      connect() {
+        paperCfg = {url:StrategyBackup.worker, activeId:paperCfg.activeId, token:""};
+        savePaperCfg();
+        $("paperUrl").value = paperCfg.url;
+        $("paperToken").value = "";
+        paperBootstrap(true);
+        backup.retry();
+      }
+    });
+    if (!ownerPanel?.session()) paperBootstrap();
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init); else init();
 })();

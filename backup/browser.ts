@@ -1,4 +1,6 @@
 import { z } from "zod";
+export { ownerPanel } from "../owner/browser";
+export { worker } from "../owner/preferences";
 import { endpoint, fileSchema, sha, versionsSchema, type Versions } from "./schema";
 
 type App = {
@@ -127,8 +129,13 @@ export function start(app: App, fresh: boolean) {
     }
   });
   save();
-  if (typeof fetch === "function") void sync();
+  const ready = typeof fetch === "function" ? sync() : Promise.resolve();
   return {
+    ready,
+    setEnabled(enabled: boolean) {
+      toggle.checked = state.enabled = enabled;
+      save();
+    },
     retry: () => sync(),
     stale: () => stale,
     change() {

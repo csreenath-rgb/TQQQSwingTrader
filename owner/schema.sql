@@ -1,0 +1,14 @@
+CREATE TABLE IF NOT EXISTS passkeys (
+  id TEXT PRIMARY KEY, public_key TEXT NOT NULL, counter INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS challenges (
+  nonce TEXT PRIMARY KEY, purpose TEXT NOT NULL, expires INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS expiry ON challenges(expires);
+CREATE TABLE IF NOT EXISTS sessions (
+  digest TEXT PRIMARY KEY, expires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS preferences (
+  owner INTEGER PRIMARY KEY CHECK(owner = 1), revision INTEGER NOT NULL, body TEXT NOT NULL
+);
+INSERT OR IGNORE INTO preferences VALUES (1, 0, 'null');
