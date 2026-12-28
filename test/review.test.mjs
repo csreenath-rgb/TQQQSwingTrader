@@ -10,39 +10,26 @@ const v=load("data/versions.json").versions[0], E=globalThis.Engine;
 const bundle=buildSync({entryPoints:["owner/execution.ts"],bundle:true,format:"cjs",write:false}).outputFiles[0].text;
 const mod={exports:{}};
 Function("module",bundle)(mod);
-const {execute,validTargets,outcome}=mod.exports;
+const {prepare,validTargets,outcome}=mod.exports;
 const target=[{symbol:"TQQQ",weight:1}];
 
-test("Invalid snapshots, outstanding orders, rejected and pending sales",async()=>{
+test("Invalid snapshots, outstanding orders and submission status",async()=>{
   const cash={equity:1000,cash:1000,account_blocked:false,trading_blocked:false};
   let writes=0;
   async function simulate(acct,positions,orders=[],status="rejected"){
-    return execute(async(path,method)=>{
+    return prepare(async(path,method)=>{
       if(path==="/v2/account")return acct;
       if(path==="/v2/positions")return positions;
       if(path.includes("?"))return orders;
       if(method)writes++;
       return {symbol:positions.length?"SQQQ":"TQQQ",id:"ticket",status};
-    },planRebalance,target,0,false,"2026-12-28",async()=>{});
+    },planRebalance,target,0,false);
   }
   for(const a of [null,[],[{}]])await assert.rejects(simulate({...cash,cash:0},a));
   await assert.rejects(simulate({...cash,equity:0},[]));
   await assert.rejects(simulate(cash,[],[{id:"manual",symbol:"TQQQ",client_order_id:"other",status:"new"}]));
   assert.throws(()=>validTargets([...target,...target]));
   assert.equal(writes,0);
-  assert.equal((await simulate(cash,[])).status,"failed");
-  assert.equal((await simulate(cash,[],[],"filled")).status,"review");
-  assert.equal((await simulate({...cash,cash:0},[{symbol:"SQQQ",market_value:1000,side:"long"}],[],"new")).status,"partial");
-  assert.equal(writes,3);
-  let filled=false;
-  const complete=await execute(async(path,method)=>{
-    if(path==="/v2/account")return {...cash,cash:filled?0:1000};
-    if(path==="/v2/positions")return filled?[{symbol:"TQQQ",market_value:1000,side:"long"}]:[];
-    if(path.includes("?"))return [];
-    if(!method)filled=true;
-    return {symbol:"TQQQ",id:"simulated",status:filled?"filled":"accepted"};
-  },planRebalance,target,0,false,"2026-12-28",async()=>{});
-  assert.equal(complete.status,"filled");
   assert.equal(outcome([{ok:true,status:"accepted"}],1),"submitted");
 });
 

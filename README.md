@@ -156,7 +156,17 @@ The Worker checks the owner header and validates the snapshot before using its e
 
 ### Phase 1. Paper execution and settings (1, 2, 4, 14)
 
-Use a dedicated paper account. The planner may sell any supported fund outside the target. Unknown symbols, short positions, inconsistent balances, missing positions and unverified open orders stop execution. Only stale tagged strategy orders are eligible for cancellation. A confirmed submission can still be pending. Check the broker and the run log for partial, failed or review results. Purchases wait for confirmed sales. A pending sale, including a premarket sale, can leave purchases unsubmitted. There is no automatic second batch that session.
+Use a dedicated paper account. The planner may sell any supported fund outside the target. Unknown symbols, short positions, inconsistent balances, missing positions and unverified open orders stop execution. Any outstanding order blocks a new plan. The Worker does not cancel it. A confirmed submission can still be pending.
+
+#### Automatic recovery for new paper rebalances
+
+The Worker stores the session reservation and original plan in one D1 transaction. Every order has a deterministic client order ID. Recovery uses a database lease and records intent before submission. If the response is lost, the Worker looks up the order by ID. An unresolved submission never gets blindly repeated.
+
+After all sales fill, recovery checks account quantities against recorded fills and recalculates outstanding purchases at current values, capped at available cash. Partial purchases are monitored. The Worker keeps the original target and checks residual drift before reporting completion. A different configuration revision, unrelated order, rejection, session expiry or three unsuccessful broker checks stops recovery for review. Check the broker before making corrections. Older log entries without a saved plan cannot initiate purchases.
+
+Existing weekday triggers check active plans at 13:00 and 13:15 UTC, every five minutes from 16:00 through 20:55 UTC, and at 21:15 and 21:45 UTC. Opening fills can wait until 16:00 UTC. Recovery runs independently of browser sessions. The dashboard refreshes the tracker every minute when visible and connected. Dashboard reads and previews cannot resume a plan. Status changes enter the email and Telegram queue with separate delivery receipts.
+
+Run `node --test test/recovery.test.mjs` for the isolated broker, concurrency and browser scenarios.
 
 Apply `owner/schema.sql` before deploying the Worker. The first configuration read can seed D1 from the previous Worker key. D1 then owns the active strategy and alert list. After a revision conflict, reload and review before saving. Manual execution requires an open market, the latest completed session and the verified Worker target. A manual batch consumes the same session reservation as the schedule.
 

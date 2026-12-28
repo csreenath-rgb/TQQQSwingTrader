@@ -1043,7 +1043,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
       "<div class='ctl'><label>Owner token for enrollment</label><input type='password' autocomplete='off' id='paperToken' placeholder='Only for first setup' style='width:230px'></div>" +
       "<div class='ctl'><label>Active strategy <span class='hint'>(paper &amp; auto-rebalance)</span></label><select id='paperActiveSel' style='width:230px'></select></div>" +
       "<div class='btn-row'><button class='btn' id='btnPaperConnect'>Save &amp; connect</button><button class='btn primary' id='btnPaperExec'>Rebalance to Worker strategy at prior close</button><button class='btn' id='btnPaperHistory'>Trade history</button><button class='btn ghost' id='btnPaperDry'>Preview scheduled trade (dry run)</button><button class='btn ghost' id='btnPaperNotify'>Send test notification</button></div>" +
-      "<div class='nl-status' id='paperStatus'></div><div id='paperResult'></div><div id='paperHistory'></div><div id='paperAccount' style='margin-top:10px'></div><div id='paperRuns' style='margin-top:10px'></div>";
+      "<div class='nl-status' id='paperStatus'></div><div id='paperResult'></div><div id='paperHistory'></div><div id='paperAccount' style='margin-top:10px'></div><div id='recoveryTracker' role='status' aria-live='polite' style='margin:10px 0'></div><div id='paperRuns' style='margin-top:10px'></div>";
     $("paperUrl").value = paperCfg.url || ""; $("paperToken").value = paperCfg.token || "";
     const pas = $("paperActiveSel");
     if (pas) { renderPaperActiveSel(); pas.onchange = () => { paperCfg.activeId = pas.value; savePaperCfg(); if (pas.value !== "__worker") pushActiveStrategy(); else setPaperStatus("Following the Worker's active strategy: " + (workerActive ? workerActive.name : "—")); }; }
@@ -1061,16 +1061,37 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     ? "same-day strategy: trades ~15 min before the close (fill subject to broker confirmation)"
     : "weekdays before the open (signal from the prior close, fills at the open)";
   const fmtTargets = t => (t || []).map(x => x.symbol + " " + Math.round(x.weight * 100) + "%").join(", ");
+  function renderRecovery(job) {
+    const host=$("recoveryTracker");
+    if(!host)return;
+    host.replaceChildren();
+    const line=(tag,text)=>{
+      const el=document.createElement(tag); el.textContent=text; host.append(el);
+    };
+    if(!job){line("div","Automatic recovery · No tracked rebalance yet");return;}
+    const labels={"pending-sales":"Waiting for sales","pending-buys":"Waiting for purchases",confirming:"Verifying broker response",review:"Manual review required",filled:"Rebalance verified",planned:"Preparing orders"};
+    line("strong",(labels[job.status]||job.status)+" · "+job.strategy+" · "+job.session);
+    for(const item of job.results){
+      line("div",item.side.toUpperCase()+" "+item.symbol+" · "+item.status.replaceAll("_"," ")+(item.filled?" · "+item.filled+" shares filled":""));
+    }
+    if(job.error)line("div",job.error);
+    line("div","Last check "+new Date(job.updated).toLocaleString()+(job.active?" · Automatic recovery on existing Worker ticks (every 5 min from 16:00 to 20:55 UTC on weekdays)":""));
+  }
+  window.setInterval(()=>{
+    if(!document.hidden&&paperCfg.url&&(paperCfg.token||ownerSession()))paperRuns();
+  },60000);
   async function paperRuns() {
     const host = $("paperRuns"); if (!host) return;
     try {
-      const runs = ((await paperFetch("/runs")).runs || []).slice(0, 8);
+      const log=await paperFetch("/runs");
+      renderRecovery(log.recovery);
+      const runs = (log.runs || []).slice(0, 8);
       if (!runs.length) { host.innerHTML = "<div class='legend-note'>Automated rebalancing (Cloudflare scheduler): no runs logged yet. Active strategy timing: " + activeTiming() + ".</div>"; return; }
       const rows = runs.map(r => "<tr><td style='text-align:left'>" + r.session + "</td><td style='text-align:left;font-weight:600;color:" + (r.status === "error" ? "var(--red)" : r.status === "traded" ? "var(--green)" : "var(--muted)") + "'>" + (RUN_LABEL[r.status] || r.status) + "</td><td style='text-align:left'>" + (r.strategy || "") + "</td><td style='text-align:left'>" + fmtTargets(r.targets) + "</td><td style='text-align:left'>" +
         (r.error ? "<span style='color:var(--red)'>" + r.error + "</span>" : (r.results && r.results.length ? r.results.map(x => x.symbol + " " + (x.side || x.action || "") + (x.notional ? " " + money(x.notional) : "") + (" ("+(x.status || (x.ok?"submitted":"failed"))+")")).join("; ") : (r.drift != null ? "drift " + (Math.round(r.drift * 1000) / 10) + "%" : ""))) + "</td></tr>").join("");
       host.innerHTML = "<div class='legend-note' style='margin-bottom:4px'><b>Automated runs</b> &mdash; Cloudflare scheduler; active strategy timing: " + activeTiming() + ".</div>" +
         "<div class='scroll-x'><table class='cmp'><thead><tr><th style='text-align:left'>Session</th><th style='text-align:left'>Outcome</th><th style='text-align:left'>Strategy</th><th style='text-align:left'>Target</th><th style='text-align:left'>Orders / detail</th></tr></thead><tbody>" + rows + "</tbody></table></div>";
-    } catch (e) { host.innerHTML = "<div class='legend-note'>Automation log unavailable (" + e.message + "). Deploy the updated Worker (<code>npx wrangler deploy</code>) to enable the Cloudflare scheduler.</div>"; }
+    } catch (e) { $("recoveryTracker").textContent="Recovery status unavailable"; host.innerHTML = "<div class='legend-note'>Automation log unavailable (" + e.message + "). Deploy the updated Worker (<code>npx wrangler deploy</code>) to enable the Cloudflare scheduler.</div>"; }
   }
   async function paperDryRun() {
     setPaperStatus("Asking the Worker what the scheduler would do right now&hellip;");

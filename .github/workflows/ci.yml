@@ -34,7 +34,7 @@ jobs:
         run: node build.js
       - run: npm run test:backup
       - run: python -m unittest discover -s test -p "test_*.py"
-      - run: node --test test/review.test.mjs
+      - run: node --test test/review.test.mjs test/recovery.test.mjs
       - name: Test passkey recovery in isolated Chrome
         run: node test/owner.mjs
       - name: Run test suite (engine + UI + alert script)

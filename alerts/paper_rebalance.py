@@ -27,7 +27,7 @@ def call(path, body=None):
 def describe(r):
     label = "PAPER REBALANCE " + str(r.get("status", "unknown")).upper()
     lines = [label + " - " + str(r.get("strategy", "?")),
-             "Session : " + str(r.get("session")) + (f" (signal from {r['signalDate']} close, filled at the open)" if r.get("signalDate") else ""),
+             "Session : " + str(r.get("session")) + (f" (signal from {r['signalDate']})" if r.get("signalDate") else ""),
              "Run     : " + str(r.get("trigger", "")) + " at " + str(r.get("id", ""))]
     if r.get("targets"): lines.append("Target  : " + ", ".join(f"{t['symbol']} {round(t['weight']*100)}%" for t in r["targets"]))
     if r.get("equity"): lines.append("Equity  : $" + format(int(r["equity"]), ","))
@@ -89,7 +89,7 @@ def main():
     alerts = call("/alerts")["alerts"]
     failed = False
     for r in reversed(runs):
-        if not r.get("notified") and not r.get("dry") and r.get("status") in ("traded","error","failed","review","partial","submitted","filled"):
+        if not r.get("notified") and not r.get("dry") and r.get("status") in ("traded","error","failed","review","partial","submitted","filled","pending-sales","pending-buys","confirming"):
             if not deliver(r, *describe(r)):
                 failed = True
     for a in reversed(alerts):

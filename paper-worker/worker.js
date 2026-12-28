@@ -1,8 +1,9 @@
 import { dispatch } from "../backup/worker.ts";
 import { owner, session } from "../owner/worker.ts";
 import { record, receipts } from "../owner/delivery.ts";
-import { readConfig, updateConfig, claimSession } from "../owner/config.ts";
-import { execute, validTargets, reconcile } from "../owner/execution.ts";
+import { readConfig, updateConfig } from "../owner/config.ts";
+import { start, resume, tracking } from "../owner/recovery.ts";
+import { validTargets, reconcile } from "../owner/execution.ts";
 import { planRebalance } from "./rebalance.mjs";
 import { ENGINE_DEFAULTS, etDate, parseYahoo, buildSeries, seriesFromDataset, computeTarget, toTargets, cadenceDue, bandFor, closeWindow, isSameDay, patchToday } from "./signal.mjs";
 const cors = o => ({ "Access-Control-Allow-Origin": o, "Access-Control-Allow-Methods": "GET,POST,OPTIONS", "Access-Control-Allow-Headers": "content-type,x-access-token,x-dashboard-session", "Access-Control-Max-Age": "86400" });
@@ -31,9 +32,16 @@ async function tradingDays(env, now) {
 }
 
 const brokerFor = env => (path,method,body) => alpaca(env,path,method,body);
-async function executeRebalance(env, targets, band, dry, day, revision) {
+function services(env) {
+  return {db:env.OWNER,broker:brokerFor(env),planner:planRebalance,notify:async job=>{
+    await telegram(env,describeRun(job),job.id);
+    await kickEmailNotifier(env);
+  }};
+}
+async function executeRebalance(env, targets, band, dry, day, revision, entry={}) {
   if(!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(day)) throw Error("Invalid session");
-  return execute(brokerFor(env),planRebalance,targets,band,dry,day,()=>claimSession(env.OWNER,day,revision));
+  return start(services(env),{session:day,revision,strategy:entry.strategy,trigger:entry.trigger,
+    signalDate:entry.signalDate},targets,band,dry);
 }
 async function verifyRecent(env, list) {
   // Only broker reads. Retain the original record if the broker cannot confirm a later status.
@@ -109,7 +117,7 @@ async function kickEmailNotifier(env, test = false) {
 const fmtTargets = t => (t || []).map(x => x.symbol + " " + Math.round(x.weight * 100) + "%").join(", ");
 function describeRun(e) {
   const head = "PAPER REBALANCE " + e.status.toUpperCase() + " — " + (e.strategy || "?");
-  const lines = [head, "Session: " + e.session + (e.signalDate ? " (signal from " + e.signalDate + " close, fills at the open)" : "")];
+  const lines = [head, "Session: " + e.session + (e.signalDate ? " (signal " + e.signalDate + ")" : "")];
   if (e.targets) lines.push("Target: " + fmtTargets(e.targets));
   if (e.equity) lines.push("Equity: $" + Math.round(e.equity).toLocaleString("en-US"));
   for (const r of e.results || []) lines.push("  " + r.symbol + " " + (r.side || r.action || "") + (r.notional ? " $" + Math.round(r.notional).toLocaleString("en-US") : "") + " — " + (r.status || (r.ok ? "submitted" : "failed")));
@@ -126,6 +134,10 @@ export async function autoRebalance(env, opts = {}) {
   const entry = { id: now.toISOString(), session: today, trigger: opts.trigger || "manual", dry: !!opts.dry, notified: false };
   const runs = await readRuns(env);
   try {
+    if (!opts.dry && await env.OWNER.prepare("SELECT 1 FROM recovery WHERE session=?").bind(today).first())
+      return {...entry,status:"already-ran"};
+    if (!opts.dry && await env.OWNER.prepare("SELECT 1 FROM recovery WHERE session=?").bind(today).first())
+      return {...entry,status:"already-ran"};
     if (!opts.dry && !opts.force && runs.some(r => r.session === today && !r.dry && r.status !== "error")) return { ...entry, status: "already-ran" };
     const { days } = await tradingDays(env, now);
     if (!days.includes(today)) return { ...entry, status: "not-a-trading-day" };   // weekends/holidays: nothing logged
@@ -142,7 +154,8 @@ export async function autoRebalance(env, opts = {}) {
     entry.targets = toTargets(tw, p.anchorKey);
     if (!cadenceDue(p.rebalance, today, entry.signalDate)) entry.status = "skipped-cadence";
     else {
-      const r = await executeRebalance(env, entry.targets, bandFor(p), entry.dry, today, cfg.revision);
+      const r = await executeRebalance(env, entry.targets, bandFor(p), entry.dry, today, cfg.revision, entry);
+      if(r.managed)return {...entry,...r};
       Object.assign(entry, { equity: r.equity, drift: r.drift, band: r.band, plan: r.plan, results: r.results, canceled: r.canceled });
       entry.status = r.status;
     }
@@ -209,7 +222,8 @@ export async function closeRebalance(env, opts = {}) {
     entry.targets = toTargets(tw, p.anchorKey);
     if (!cadenceDue(p.rebalance, today, prev)) entry.status = "skipped-cadence";
     else {
-      const r = await executeRebalance(env, entry.targets, bandFor(p), entry.dry, today, cfg.revision);
+      const r = await executeRebalance(env, entry.targets, bandFor(p), entry.dry, today, cfg.revision, entry);
+      if(r.managed)return {...entry,...r};
       Object.assign(entry, { equity: r.equity, drift: r.drift, band: r.band, plan: r.plan, results: r.results, canceled: r.canceled });
       entry.status = r.status;
     }
@@ -344,9 +358,16 @@ export default {
           await (isRuns ? writeRuns(env, list) : writeAlerts(env, list));
           return json({ ok: true }, 200, o);
         }
-        if (isRuns) await verifyRecent(env,list);
+        let recovery=null;
+        if(isRuns){
+          await verifyRecent(env,list);
+          const history=await tracking(env.OWNER);
+          recovery=history.latest;
+          list.push(...history.events);
+          list.sort((a,b)=>b.id.localeCompare(a.id));
+        }
         await receipts(env.OWNER,list);
-        return json(isRuns ? { runs: list } : { alerts: list }, 200, o);
+        return json(isRuns ? { runs: list, recovery } : { alerts: list }, 200, o);
       }
       if (url.pathname === "/run-now" && req.method === "POST") {   // defaults to a DRY run (computes, places nothing)
         const b = await req.json().catch(() => ({}));
@@ -430,8 +451,8 @@ export default {
         const expected=validTargets(toTargets(computeTarget(series,p),p.anchorKey));
         if(requested.length!==expected.length||expected.some(x=>!requested.some(t=>t.symbol===x.symbol&&Math.abs(x.weight-t.weight)<1e-7)))
           return json({error:"Local target differs from the Worker. Refresh before submitting."},409,o);
-        const r=await executeRebalance(env,expected,bandFor(p),false,today,cfg.revision);
-        if(!r.skipped && r.status!=="balanced"){
+        const r=await executeRebalance(env,expected,bandFor(p),false,today,cfg.revision,{strategy:act.name,trigger:"manual",signalDate:previous});
+        if(!r.managed && !r.skipped && r.status!=="balanced"){
           const runs=await readRuns(env);
           runs.unshift({...r,session:today,id:now.toISOString(),trigger:"manual",strategy:act.name,targets:expected,signalDate:previous});
           await writeRuns(env,runs);
@@ -447,6 +468,8 @@ export default {
   //   "15,45 21"  after-close signal alerts (+retry at :45, which reports errors)
   async scheduled(event, env, ctx) {
     const c = event.cron || "", min = new Date(event.scheduledTime || Date.now()).getUTCMinutes();
+    // Reads and dry runs never advance existing plans.
+    ctx.waitUntil(resume(services(env)).catch(e=>console.error("Recovery check failed",e.message)));
     const job = c.includes(" 21 ") ? ["signalAlerts", signalAlerts(env, { trigger: "cron " + c, final: min >= 45 })]
       : c.startsWith("*/5") ? ["closeRebalance", closeRebalance(env, { trigger: "cron " + c })]
       : ["autoRebalance", autoRebalance(env, { trigger: "cron " + c })];

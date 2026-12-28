@@ -12,6 +12,23 @@ import check_signal as cs
 
 
 class DeliveryTest(unittest.TestCase):
+    def test_recovery_events_use_receipts(self):
+        statuses = ["pending-sales", "pending-buys", "confirming", "filled", "review"]
+        events = [dict(id=s, status=s, strategy="Example", telegramSent=s=="filled") for s in statuses]
+        def request(path, body=None):
+            if path == "/runs": return {"runs":events}
+            if path == "/alerts": return {"alerts":[]}
+            self.assertEqual(path,"/notification-receipt")
+            self.assertTrue(body["ok"])
+            return {"ok":True}
+        with patch.dict(os.environ,NOTIFY_MODE="scheduled"), patch.object(notify,"call",side_effect=request), \
+                patch.object(cs,"email_receipt",return_value="accepted") as email, \
+                patch.object(cs,"telegram_receipt",return_value="accepted") as telegram:
+            notify.main()
+            self.assertEqual(email.call_count,5)
+            self.assertEqual(telegram.call_count,4)
+            self.assertIn("FILLED",email.call_args_list[1].args[0])
+
     def test_queue_failures_independent(self):
         runs = [{"id":"run1","status":"error","telegramSent":True}]
         alerts = [{"id":"alert1","subject":"subject","body":"body","emailSent":True}]
