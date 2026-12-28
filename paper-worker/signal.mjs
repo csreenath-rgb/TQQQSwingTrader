@@ -48,7 +48,7 @@ export function buildSeries(T, V, today, Q) {
   let qqq = null; if (Q) out.qqq = [];
   for (const d of all) {
     const adj = T.adj[d];
-    let close = T.close[d], fill = false;
+    let close = T.close[d], fill = T.missingRange===d;
     if (close != null && adj) ratio = close / adj; else { close = adj * (ratio || 1); fill = true; }
     const high = T.high[d] != null ? T.high[d] : (fill = true, close), low = T.low[d] != null ? T.low[d] : (fill = true, close);
     if(!fill && (low>close||high<close))throw Error("Invalid TQQQ range on "+d);
@@ -143,6 +143,8 @@ export const isSameDay = p => (p && p.executeTiming) === "sameClose";
 // using today's adjustment factor when available, with high/low widened to it.
 export function patchToday(X, meta, today, prev) {
   const m = meta || {};
+  // Preserve the absence of a daily range even if the live quote is valid.
+  if(![X.high[today],X.low[today]].every(x=>Number.isFinite(x)&&x>0))X.missingRange=today;
   const ratio=X.adj[today]>0&&X.close[today]>0?X.adj[today]/X.close[today]:1;
   if(X.close[today]!=null&&(X.low[today]>X.close[today]||X.high[today]<X.close[today]))throw Error('Invalid intraday price range');
   if (m.regularMarketPrice != null && m.regularMarketTime && etDate(m.regularMarketTime * 1000) === today) {

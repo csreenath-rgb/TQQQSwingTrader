@@ -89,7 +89,7 @@ def main():
     alerts = call("/alerts")["alerts"]
     failed = False
     for r in reversed(runs):
-        if not r.get("notified") and not r.get("dry") and r.get("status") in ("traded","error","failed","review","partial","submitted","filled","pending-sales","pending-buys","confirming"):
+        if not r.get("progressOnly") and not r.get("notified") and not r.get("dry") and r.get("status") in ("traded","error","failed","review","partial","submitted","filled","pending-sales","pending-buys","confirming"):
             if not deliver(r, *describe(r)):
                 failed = True
     for a in reversed(alerts):

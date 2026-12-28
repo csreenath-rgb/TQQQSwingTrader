@@ -116,7 +116,7 @@ const same=(a,b)=>a.length===b.length&&a.every((x,i)=>x===b[i]);
 const exact=E.runBacktest(DATA,near), real=E.runBacktest(DATA,{...near,closeFill:"realistic"});
 ok("new settings switched off == not set", same(exact.equity,E.runBacktest(DATA,{...near,closeFill:"exact",trendBuffer:0,bearShortOnly:false}).equity));
 ok("realistic near-close ends below the exact close", real.equity.at(-1)<exact.equity.at(-1) && !exact.lateRange);
-ok("realistic near-close shows the median run inside its range", real.lateRange.low<=real.equity.at(-1) && real.equity.at(-1)<=real.lateRange.high && real.lateRange.low<real.lateRange.high);
+ok("realistic near-close shows a fixed run inside its range", real.lateRange.low<=real.equity.at(-1) && real.equity.at(-1)<=real.lateRange.high && real.lateRange.low<real.lateRange.high);
 ok("realistic near-close is reproducible", same(real.equity,E.runBacktest(JSON.parse(JSON.stringify(DATA)),{...near,closeFill:"realistic"}).equity));
 ok("closeFill has no effect on next-open strategies", same(E.runBacktest(DATA,base).equity,E.runBacktest(DATA,{...base,closeFill:"realistic"}).equity));
 ok("100%TQQQ realistic == B&H (the late move cancels without trades)", relerr(E.runBacktest(DATA,{...near,closeFill:"realistic",enginePct:100,tradingCostBps:0,lookup:[{h:0,f:0},{h:1,f:0}]}).equity.at(-1),E.buyHold(DATA.tqqq,DATA.dates,exact.dates,1e5).at(-1))<1e-9);
@@ -129,7 +129,7 @@ const full={...near,trendBuffer:5,bearShortOnly:true,whipsaw:true,whipsawDetecto
 let pBad=0;
 for(let i=N0-900;i<N0;i+=7){   // the shortcut must equal recomputing every indicator from a series that ends on the provisional price
   const e=lm[i], cutS=a=>a.slice(0,i+1), s={tqqq:cutS(DATA.tqqq),qqq:cutS(DATA.qqq),vix:cutS(DATA.vix),tqqq_high:cutS(DATA.tqqq_high),tqqq_low:cutS(DATA.tqqq_low),tqqq_close:cutS(DATA.tqqq_close)};
-  s.tqqq[i]/=1+e; s.qqq[i]/=1+e/3;
+  s.vix[i]=s.vix[i-1];s.tqqq[i]/=1+e; s.qqq[i]/=1+e/3;
   const a=E.provisionalTarget(i,e,fi,DATA,full), b=E.targetWeights(i,E.signalIndicators(s,full),s,full);
   if(["tqqq","sqqq","tlt","bil","jepq","h","rsi","vol","er","sma"].some(k=>relerr(a[k],b[k])>1e-6&&Math.abs(a[k]-b[k])>1e-9)||a.below!==b.below)pBad++;
 }
@@ -141,10 +141,10 @@ ok("trend buffer: the Worker's 600-session window gives the same state as full h
 const buf=E.runBacktest(DATA,{...near,trendBuffer:5});
 ok("trend buffer reduces trades", buf.stats.rebalCount<exact.stats.rebalCount*0.8);
 const bt3=E.runBacktest(DATA,{...near,bearShortOnly:true}), bi=bt3.ind;
-ok("bear-only: SQQQ is held only while QQQ is below its 200-day average", bt3.dates.every((d,k)=>bt3.wHist[k].sqqq<1e-9||bi.bear[bt3.i0+k]===true||!bt3.rebalEvents.some(x=>x.date===d&&x.sqqq>0)) && bt3.rebalEvents.every(x=>x.sqqq===0||bi.bear[DATA.dates.indexOf(x.date)]) && bt3.stats.avgBil>0.01);
+ok("bear-only: SQQQ targets require QQQ below its 200-day average", bt3.dates.every((d,k)=>bt3.wHist[k].sqqq<1e-9||bi.bear[bt3.i0+k]===true||!bt3.rebalEvents.some(x=>x.date===d&&x.sqqq>0)) && bt3.rebalEvents.every(x=>x.sqqq===0||bi.bear[DATA.dates.indexOf(x.date)]) && bt3.stats.avgBil>0.01);
 ok("bear-only: weights sum to 1", bt3.wHist.every(w=>Math.abs(w.tqqq+w.sqqq+w.jepq+w.tlt+w.bil-1)<1e-9));
 const ab=E.runBacktest(DATA,{...near,bearShortOnly:true,anchorKey:"bil"});
-ok("bear-only with a BIL anchor uses one BIL sleeve", ab.stats.avgBil===0 && ab.rebalEvents.some(x=>x.jepq>0.31));
+ok("bear-only combines BIL orders and measures the hedge separately", ab.stats.avgBil>0 && ab.rebalEvents.some(x=>x.jepq>0.31));
 ok("bear-only without QQQ/BIL prices is refused", !!E.runBacktest({...DATA,qqq:null},{...near,bearShortOnly:true}).error);
 
 console.log("\n"+(fails?fails+" FAILURES":"ALL ENGINE TESTS PASSED"));

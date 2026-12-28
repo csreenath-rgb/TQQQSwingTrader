@@ -12,9 +12,18 @@ import check_signal as cs
 
 
 class DeliveryTest(unittest.TestCase):
+    def test_allocation_precision(self):
+        p = dict(rebalance="signal", rebalanceBand=10)
+        for shift, expected in [(0.05, False), (0.05004, True), (0.04996, False)]:
+            w = dict(tqqq=0.7-shift, sqqq=0.3+shift, jepq=0, tlt=0, bil=0)
+            target, _, _, changed = cs.allocation_change(w, dict(tqqq=0.7, sqqq=0.3), p)
+            self.assertEqual(target, w)
+            self.assertEqual(changed, expected)
+
     def test_recovery_events_use_receipts(self):
         statuses = ["pending-sales", "pending-buys", "confirming", "filled", "review"]
         events = [dict(id=s, status=s, strategy="Example", telegramSent=s=="filled") for s in statuses]
+        events.insert(0, dict(id="progress", status="pending-sales", progressOnly=True))
         def request(path, body=None):
             if path == "/runs": return {"runs":events}
             if path == "/alerts": return {"alerts":[]}

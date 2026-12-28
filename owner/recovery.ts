@@ -5,14 +5,14 @@ import {prepare, snapshot, openOrders, validTargets, type Broker, type Planner, 
 
 type Action=Order & {replacement?:string;client:string; orderId?:string; status:string; ok:boolean; filled:number};
 type Meta={session:string;revision:number;executionRevision?:number;strategy:string;trigger:string;signalDate?:string};
-type Job=Meta & {monitoring?:boolean;id:string;started:string;updated:string;status:string;error?:string;active:boolean;
+type Job=Meta & {progressOnly?:boolean;monitoring?:boolean;id:string;started:string;updated:string;status:string;error?:string;active:boolean;
   targets:Target[];plan:Plan;band:number;equity:number;qty:Record<string,number>;results:Action[];attempts:number};
 type Services={db:D1Database;broker:Broker;planner:Planner;waitForFill?:()=>Promise<void>;notify:(job:Job)=>Promise<void>};
 const dateET=(iso:string)=>new Date(iso).toLocaleDateString("en-CA",{timeZone:"America/New_York"});
 const ticket=z.object({id:z.string().regex(/^[\w-]+$/),client_order_id:z.string(),symbol:z.string(),side:z.string(),
   replaced_by:z.string().regex(/^[\w-]+$/).nullish(),status:z.string(),filled_qty:z.coerce.number().finite().nonnegative()});
 const clock=z.object({is_open:z.boolean(),timestamp:z.string(),next_open:z.string(),next_close:z.string()});
-const pending=new Set(["accepted","new","pending_new","partially_filled","accepted_for_bidding","pending_cancel"]);
+const pending=new Set(["accepted","new","pending_new","partially_filled","accepted_for_bidding"]);
 class Stop extends Error {}
 const terminal=new Set(["filled","rejected","expired","canceled"]);
 const unresolved=(a:Action)=>!!a.replacement||(a.status!=="waiting"&&!terminal.has(a.status));
@@ -105,7 +105,9 @@ async function advance(s:Services,day:string){
     if(cfg?.rev!==executionRevision)throw new Stop("Strategy changed during execution");
     const known=new Set(job.results.filter(a=>a.orderId).map(a=>a.orderId));
     const history=z.array(z.object({id:z.string()})).parse(await broker("/v2/orders?status=all&limit=100&after="+encodeURIComponent(job.started)));
-    if(history.length>=100||[...history,...await openOrders(broker)].some(o=>!known.has(o.id)))
+    const open=await openOrders(broker);
+    if(open.some(o=>!pending.has(o.status)))throw new Stop("Open order changing or unverified. Review broker activity.");
+    if(history.length>=100||[...history,...open].some(o=>!known.has(o.id)))
       throw new Stop("Unrecognized broker activity. Check account orders.");
     const state=await snapshot(broker);
     assertPositions(job,state.qty);
@@ -193,7 +195,9 @@ async function advance(s:Services,day:string){
   job.active=!["filled","review","skipped-band","balanced"].includes(job.status);
   job.monitoring=job.status==="review"&&job.results.some(unresolved);
   job.updated=new Date().toISOString();
-  const changed=job.status!==previous||(frozen&&ticketState()!==before);
+  const ticketChanged=ticketState()!==before;
+  const changed=job.status!==previous||ticketChanged;
+  job.progressOnly=job.status===previous&&!frozen&&ticketChanged;
   if(changed)job.id=job.updated+"#"+job.status;
   const body=JSON.stringify(job);
   const writes=[db.prepare("UPDATE recovery SET body=?,active=? WHERE session=? AND lease=?").bind(body,Number(job.active||job.monitoring),day,key)];
@@ -201,7 +205,7 @@ async function advance(s:Services,day:string){
   writes.push(db.prepare("UPDATE recovery SET lease='',expires=0 WHERE session=? AND lease=?").bind(day,key));
   const saved=await db.batch(writes);
   if(!saved[0].meta.changes)return;
-  if(changed)await s.notify(job).catch(()=>console.error("Recovery notice queued for scheduled delivery"));
+  if(changed&&!job.progressOnly)await s.notify(job).catch(()=>console.error("Recovery notice queued for scheduled delivery"));
   return job;
 }
 export async function resume(s:Services){
@@ -219,6 +223,6 @@ export async function resume(s:Services){
 }
 export async function tracking(db:D1Database){
   const latest=await db.prepare("SELECT body FROM recovery ORDER BY session DESC LIMIT 1").first<{body:string}>();
-  const events=await db.prepare("SELECT body FROM recovery_events ORDER BY rowid DESC LIMIT 30").all<{body:string}>();
+  const events=await db.prepare("SELECT body FROM recovery_events WHERE rowid IN (SELECT rowid FROM recovery_events WHERE coalesce(json_extract(body,'$.progressOnly'),0)=0 ORDER BY rowid DESC LIMIT 30) OR rowid IN (SELECT rowid FROM recovery_events ORDER BY rowid DESC LIMIT 30) ORDER BY rowid DESC").all<{body:string}>();
   return {latest:latest?JSON.parse(latest.body) as Job:null,events:events.results.map(x=>JSON.parse(x.body) as Job)};
 }

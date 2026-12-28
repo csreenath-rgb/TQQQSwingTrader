@@ -30,9 +30,9 @@ setTimeout(() => {
   ok("near-close, buffer and bear-only controls: realistic / 0 / off", val("c_closeFill") === "realistic" && +val("c_trendBuffer") === 0 && doc.getElementById("c_bearShortOnly").checked === false);
   { const set = (id, v) => { const e = doc.getElementById(id); if (e.type === "checkbox") e.checked = v; else e.value = v; e.dispatchEvent(new dom.window.Event("change")); };
     set("c_executeTiming", "sameClose"); set("c_trendBuffer", 5); set("c_bearShortOnly", true);
-    ok("near-close note, buffer and bear-only text shown", txt("windowNote").includes("median of 15 runs") && txt("summary").includes("5% buffer") && txt("summary").includes("BIL"));
+    ok("near-close note, buffer and bear-only text shown", txt("windowNote").includes("fixed path") && txt("summary").includes("5% buffer") && txt("summary").includes("BIL"));
     ok("comparison table shows a BIL hedge", /BIL hedge[^]*?% \/ [\d.]+% \/ (?!0\.0%)[\d.]+%/.test(txt("cmpTable")));
-    set("c_executeTiming", "nextOpen"); ok("no simulated-fill note for next-open", !txt("windowNote").includes("median of")); set("c_trendBuffer", 0); set("c_bearShortOnly", false); }
+    set("c_executeTiming", "nextOpen"); ok("no simulated-fill note for next-open", !txt("windowNote").includes("fixed path")); set("c_trendBuffer", 0); set("c_bearShortOnly", false); }
   ok("tax controls present", doc.getElementById("c_accountType") && doc.getElementById("c_stRate") && doc.getElementById("c_ltRate"));
   ok("default account = taxable", val("c_accountType") === "taxable");
   ok("KPIs show after-tax label", txt("kpis").toLowerCase().includes("after-tax"));

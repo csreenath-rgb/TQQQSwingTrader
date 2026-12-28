@@ -107,7 +107,7 @@
     { title: "Rules", items: [
       { key: "vetoRsiOversold", label: "Oversold veto (stay long)", type: "switch" },
       { key: "safetySwitch", label: "VIX safety switch (SQQQ&rarr;TLT)", type: "switch" },
-      { key: "bearShortOnly", label: "Short only in bear markets", hint: "SQQQ only while QQQ is below its 200-day average; otherwise T-bills", type: "switch" },
+      { key: "bearShortOnly", label: "Bear-market filter for new targets", hint: "Uses BIL outside bear markets. Existing positions follow the rebalance schedule and band.", type: "switch" },
       { key: "jepqRouteIncome", label: "Model anchor income purchases of TQQQ (backtest only)", type: "switch" } ] },
     { title: "Taxes", items: [
       { key: "accountType", label: "Account type", type: "select", options: ["taxable", "taxAdvantaged"], optionLabels: ACCT_LABELS },
@@ -129,6 +129,7 @@
       host.appendChild(wrap);
     });
     syncControlsFromParams();
+    host.querySelectorAll("[data-lk]").forEach(el=>el.addEventListener("change",onControlChange));
   }
   function buildControl(it) {
     const row = document.createElement("div");
@@ -158,6 +159,7 @@
       const box = document.createElement("span"); box.style.cssText = "display:flex;align-items:center;gap:5px";
       input = document.createElement("input"); input.type = it.type === "date" ? "date" : "number";
       input.id = "c_" + it.key; if (it.step) input.step = it.step;
+      if(RANGES[it.key]) [input.min,input.max]=RANGES[it.key];
       if (it.type === "date") { input.min = D.dates[0]; input.max = D.dates[D.dates.length - 1]; }
       box.appendChild(input);
       if (it.suffix) { const s = document.createElement("span"); s.className = "hint"; s.textContent = it.suffix; box.appendChild(s); }
@@ -194,20 +196,42 @@
       if (it.type === "switch") p[it.key] = el.checked;
       else if (it.type === "select") p[it.key] = el.value;
       else if (it.type === "date") p[it.key] = el.value;
-      else p[it.key] = +el.value;
+      else p[it.key] = el.value.trim()==="" ? NaN : +el.value;
     }));
     const lk = [];
     document.querySelectorAll("[data-lk]").forEach(inp => {
       const i = +inp.dataset.lk, f = inp.dataset.f; lk[i] = lk[i] || {};
       const original=params.lookup[i]?.f;
-      lk[i][f] = f==="h" ? +inp.value :
+      lk[i][f] = !inp.value.trim()?NaN:f==="h" ? +inp.value :
         original!=null && inp.value===lookupPercent(original) ? original : Number(inp.value)/100;
     });
     if (lk.length) p.lookup = lk.filter(Boolean);
     return p;
   }
+  function settingsProblem(p){
+    for(const [key,[lo,hi]] of Object.entries(RANGES)){
+      const n=p[key];
+      if(!Number.isFinite(n)||n<lo||n>hi)return key+" must be between "+lo+" and "+hi+".";
+      if(key.endsWith("Window")&&!Number.isInteger(n))return key+" requires a whole number of sessions.";
+    }
+    if(!p.startDate||!p.endDate||p.startDate>=p.endDate||!Number.isFinite(Date.parse(p.startDate)+Date.parse(p.endDate)))return "Select a valid start and later end date.";
+    if(!Array.isArray(p.lookup)||!p.lookup.length||p.lookup.some((v,i)=>!v||![v.h,v.f].every(x=>Number.isFinite(x)&&x>=0&&x<=1)||(i&&v.h<=p.lookup[i-1].h)))return "Use increasing hedge scores from 0 to 1 and allocations from 0 to 100%.";
+    return "";
+  }
+  function checkedSettings(){
+    const p=readParams(), problem=settingsProblem(p);
+    if(problem)throw Error(problem);
+    return p;
+  }
+  function disableOutputs(value){
+    for(const id of ["btnSave","btnUpdate","btnExportVers","btnExportCfg","btnPdf","btnExportMd","btnPaperExec","paperActiveSel","applyAlertList","btnExportStrats"]){
+      if($(id))$(id).disabled=value;
+    }
+  }
   function onControlChange() {
-    params = readParams();
+    const next=readParams();
+    if(settingsProblem(next)){run();return}
+    params = next;
     if (params.anchorKey !== prevAnchor) {
       const y = AINFO[params.anchorKey] ? AINFO[params.anchorKey].yield_ : params.anchorYield;
       params.anchorYield = y; const el = $("c_anchorYield"); if (el) el.value = y; prevAnchor = params.anchorKey;
@@ -225,16 +249,16 @@
   function updateSummary() {
     const p = params, anchor = 100 - p.enginePct, aLab = ALABEL(p.anchorKey);
     const _st = $("subTitle");
-    if (_st) _st.innerHTML = p.enginePct + "% Engine (TQQQ/SQQQ) + " + anchor + "% " + aLab + " anchor · " + (p.safetySwitch ? "VIX safety &rarr; TLT · " : "") + (p.bearShortOnly ? "bear-only shorts · " : "") + (p.whipsaw ? "whipsaw &rarr; TLT · " : "") + (p.accountType === "taxable" ? "after-tax · " : "") + "vs QQQ &amp; TQQQ";
+    if (_st) _st.innerHTML = p.enginePct + "% Engine (TQQQ/SQQQ) + " + anchor + "% " + aLab + " anchor · " + (p.safetySwitch ? "VIX safety &rarr; TLT · " : "") + (p.bearShortOnly ? "bear-filtered targets · " : "") + (p.whipsaw ? "whipsaw &rarr; TLT · " : "") + (p.accountType === "taxable" ? "after-tax · " : "") + "vs QQQ &amp; TQQQ";
     const sweep = p.jepqRouteIncome ? `${aLab}'s ~${p.anchorYield}%/yr income funds simulated TQQQ purchases (backtest only)` : `${aLab}'s income stays in ${aLab}`;
     const veto = p.vetoRsiOversold ? `If RSI &lt; <b>${p.rsiOversold}</b> the hedge is <b>vetoed</b>.` : `Oversold veto <b>off</b>.`;
     const safety = p.safetySwitch ? `If <b>VIX</b> &gt; <b>${p.vixThresh}</b>, the SQQQ hedge goes to <b>TLT</b>.` : `VIX safety switch <b>off</b>.`;
     let whip = p.whipsaw ? `<b>Whipsaw filter ON</b> (${p.whipsawDetector}): in choppy markets the entire engine parks in <b>TLT</b>.` : `Whipsaw filter <b>off</b>.`;
-    const bear = p.bearShortOnly ? ` SQQQ is held only while <b>QQQ is below its 200-day average</b>; otherwise that share sits in T-bills (<b>BIL</b>).` : "";
+    const bear = p.bearShortOnly ? ` New targets use SQQQ only when <b>QQQ is below its 200-day average</b>. Otherwise they use BIL. Existing shorts can remain until a rebalance.` : "";
     const cadence = p.rebalance === "signal"
       ? `Evaluated <b>daily</b>; trades only when holdings differ from target by more than <b>${p.rebalanceBand}%</b>`
       : `Rebalanced <b>${p.rebalance}</b>`;
-    const timing = p.executeTiming === "sameClose" ? (p.closeFill === "exact" ? "modeled at the exact close (<b>overstates returns</b>: the Worker decides 9–20 minutes earlier)" : "decided and filled about 15 minutes before the close, with the rest of the day simulated (median of 15 runs)") : "executed at the next session's open (overnight gap included, like the live account)";
+    const timing = p.executeTiming === "sameClose" ? (p.closeFill === "exact" ? "modeled at the exact close (<b>overstates returns</b>: the Worker decides 9–20 minutes earlier)" : "decided and filled about 15 minutes before the close, with the rest of the day simulated (fixed path, prior-session ADX and VIX)") : "executed at the next session's open (overnight gap included, like the live account)";
     const taxLine = p.accountType === "taxable"
       ? `<b>Taxable account:</b> short-term gains taxed at <b>${p.stRate}%</b>, long-term at <b>${p.ltRate}%</b>, income at <b>${p.incomeRate}%</b>. All performance below is <b>after-tax</b>.`
       : `<b>Tax-advantaged account</b> (IRA/401k) — no taxes modeled.`;
@@ -306,7 +330,9 @@
     const { out, notes } = clampPatch(patch);
     if (out.__reset) { params = structuredClone(DEFAULTS); prevAnchor = params.anchorKey; buildControls(); updateSummary(); persist(); run(); return setNL("Reset to defaults."); }
     if (!notes.length) return setNL(`Couldn't map that. Try "anchor schd", "signal-driven rebalance", "tax-advantaged", "short-term 25", "engine 80%".`, true);
-    params = { ...readParams(), ...out };
+    const next={...readParams(),...out};
+    if(settingsProblem(next))return setNL(settingsProblem(next),true);
+    params=next;
     if (params.anchorKey !== prevAnchor) prevAnchor = params.anchorKey;
     syncControlsAfterPatch(); updateSummary(); persist(); run();
     setNL(`Applied via ${source}: ${notes.join("; ")}.`);
@@ -371,10 +397,17 @@
     try {
       const p = readParams();
       if ($("throughLatest").checked) p.endDate=D.dates.at(-1);
+      const invalid=settingsProblem(p);
+      if(invalid)throw Error(invalid);
+      updateSummary();
       const selected=versions.filter(v=>compare.ver[v.id]!==false);
       const common=Math.max(...[p,...selected.map(v=>({...DEFAULTS,...v.params}))].map(E.warmup));
       if (!D.dates[common]) throw Error("Insufficient shared history");
       if(p.startDate<D.dates[common]) p.startDate=D.dates[common];
+      for(const v of selected){
+        const issue=settingsProblem({...DEFAULTS,...v.params});
+        if(issue)throw Error(v.name+" — "+issue);
+      }
       const cur = buildRun(p);
       if(cur.error) throw Error(cur.error);
       const versionRuns = versions.map(v => {
@@ -384,10 +417,13 @@
         return {v,run};
       });
       $("windowNote").textContent="Chart "+cur.bt.dates[0]+" – "+cur.bt.dates.at(-1)+" · Latest target "+D.dates.at(-1)+" · "+TIMING_LABELS[p.executeTiming]+
-        (cur.bt.lateRange?" · Fills simulated: median of "+cur.bt.lateRange.paths+" runs, which ended between "+moneyShort(cur.bt.lateRange.low)+" and "+moneyShort(cur.bt.lateRange.high)+(cur.taxable?" before tax":""):"")+
+        (cur.bt.lateRange? " · Simulated fills use a fixed path and prior-session ADX and VIX. The "+cur.bt.lateRange.paths+" runs ended between "+moneyShort(cur.bt.lateRange.low)+" and "+moneyShort(cur.bt.lateRange.high)+(cur.taxable?" before tax":""):"")+
         (cur.bt.anchorFallbackDays?" · Anchor uses close-to-close returns for "+cur.bt.anchorFallbackDays+" sessions without opening prices":"")+
-        (cur.taxable?" · Strategy taxes realized gains and income. Benchmarks assume liquidation.":"");
-      $("btnPdf").disabled=$("btnExportMd").disabled=false; $("btnPaperExec").disabled=false;
+        (cur.taxable?" · Tax accrues daily on realized gains and income and is settled at year-end. Benchmarks assume liquidation.":"");
+      disableOutputs(false);
+      if(settingsProblem(readParams())){
+        for(const id of ["btnSave","btnUpdate","btnExportVers","btnExportCfg","paperActiveSel"])$(id).disabled=true;
+      }
       lastRun = { p:{...p,startDate:cur.bt.dates[0],endDate:cur.bt.dates.at(-1)}, cur, versionRuns };
       renderKPIs(cur); renderChart(currentChartType); renderTable(); renderSignal(p); renderVersionChips(); renderCompareSel();
       const s = $("runStamp"); if (s) s.textContent = "Updated " + new Date().toLocaleTimeString() + " · " + Math.round(now() - t0) + " ms";
@@ -395,10 +431,11 @@
       lastRun=null;
       if(chart) chart.destroy(); chart=null;
       for(const key of ["kpis","cmpTable","chartNote","windowNote","signalAsOf","sigState","sigScore","sigBreak","sigAlloc","sigRebal","taxNote"]) if($(key)) $(key).textContent="";
-      $("btnPdf").disabled=$("btnExportMd").disabled=true; $("btnPaperExec").disabled=true;
+      disableOutputs(true);
+      $("summary").textContent=e.message;
       const s = $("runStamp"); if (s) s.textContent = "Error: " + e.message;
       setNL("Backtest error: " + e.message + " (press F12 → Console for details)", true);
-      if (window.console) console.error(e);
+      if (window.console) console.warn(e.message);
     }
   }
 
@@ -466,8 +503,8 @@
       ds.push(series("tqqq", "#2563eb", "TQQQ"));
       ds.push(series("sqqq", "#dc2626", "SQQQ"));
       ds.push(series("tlt", "#7c3aed", "TLT"));
-      if (cur.bt.stats.avgBil > 0) ds.push(series("bil", "#0d9488", "BIL"));
-      ds.push(series("jepq", "#16a34a", ALABEL(p.anchorKey)));
+      if (cur.bt.stats.avgBil > 0) ds.push(series("bil", "#0d9488", "BIL hedge"));
+      ds.push(series("jepq", "#16a34a", p.anchorKey==="bil"?"BIL anchor":ALABEL(p.anchorKey)));
     }
     const isDD = type === "drawdown", isAlloc = type === "alloc";
     chart = new Chart($("mainChart"), {
@@ -551,7 +588,9 @@
     const exRow = (label, fn, sub) => { body += `<tr><td class="metric-name">${label}${sub ? `<small>${sub}</small>` : ""}</td>` + cols.map(fn).join("") + "</tr>"; };
     if (taxable) {
       exRow("Pretax CAGR", c => `<td>${pct(c.mPre.cagr)}</td>`, "before taxes");
-      exRow("Total taxes paid", c => `<td>${c.strat ? moneyShort(c.tax.total) : (c.benchTax != null ? moneyShort(c.benchTax) : "&mdash;")}</td>`);
+      exRow("Taxes paid at year-end", c => `<td>${c.strat ? moneyShort(c.tax.paid) : "&mdash;"}</td>`);
+    exRow("Outstanding tax accrual", c => `<td>${c.strat ? moneyShort(c.tax.accrued) : "&mdash;"}</td>`);
+    exRow("Total tax including accrual", c => `<td>${c.strat ? moneyShort(c.tax.total) : (c.benchTax != null ? moneyShort(c.benchTax) : "&mdash;")}</td>`);
       exRow("% gains short-term", c => `<td>${c.strat ? pct(c.tax.pctShortTerm) : c.benchShort == null ? "&mdash;" : pct(c.benchShort)}</td>`, "leveraged-ETF tax penalty");
     }
     exRow("Avg SQQQ / TLT / BIL hedge", c => `<td>${c.st ? (c.st.avgSqqq * 100).toFixed(1) + "% / " + (c.st.avgTlt * 100).toFixed(1) + "% / " + (c.st.avgBil * 100).toFixed(1) + "%" : "&mdash;"}</td>`, "strategy only");
@@ -654,7 +693,7 @@
   }
 
   function persist() {
-    if (backup?.stale()) return;
+    if (backup?.stale()||settingsProblem(readParams())) return;
     ownerPanel?.schedule();
     try { localStorage.setItem("lrs_state_v4", JSON.stringify({ params: readParams(), versions, compare, editingVersionId })); } catch (e) { storageBlocked = true; }
   }
@@ -694,12 +733,14 @@
       try { obj = JSON.parse(text); } catch (_) { const m = text.match(/```json\s*([\s\S]*?)```/); if (m) { try { obj = JSON.parse(m[1]); } catch (e) {} } }
       if (!obj) { setNL("Couldn't read a strategy from that file.", true); return; }
       let incoming = obj.versions || (Array.isArray(obj) ? obj : (obj.params ? [obj] : (obj.enginePct != null ? [{ name: f.name.replace(/\.[^.]+$/, ""), params: obj }] : [])));
+      if(!Array.isArray(incoming)||incoming.some(v=>!v?.params||settingsProblem({...DEFAULTS,...v.params})))return setNL("Invalid strategy settings. No versions imported.",true);
       let n = 0;
       incoming.forEach(v => { if (v && v.params) { const id = "v" + Date.now() + "_" + (n++); versions.push({ id, name: v.name || ("import" + n), color: v.color || PALETTE[versions.length % PALETTE.length], params: { ...DEFAULTS, ...v.params } }); compare.ver[id] = true; } });
       if (n) { versionsChanged(); setNL("Imported " + n + " version(s)."); } else setNL("No strategy versions found in that file.", true);
     };
     rd.readAsText(f); ev.target.value = "";
   }
+  const taxMethod="First-in, first-out lots with daily tax accrual and year-end settlement.";
   function reportRows(p) {
     return [
       ["Backtest window", p.startDate + " to " + p.endDate],
@@ -710,8 +751,9 @@
       ["Hedge weights", "trend " + p.wTrend + ", vol " + p.wVol + ", OB " + p.wRsiHot + ", OS " + p.wRsiCold],
       ["Whipsaw filter", p.whipsaw ? "ON (" + p.whipsawDetector + "; ADX<" + p.adxThresh + ", ER<" + p.erThresh + ")" : "off"],
       ["VIX safety / veto", (p.safetySwitch ? "VIX>" + p.vixThresh + " to TLT" : "off") + " / " + (p.vetoRsiOversold ? "oversold veto on" : "off")],
-      ["Short only in bear markets", p.bearShortOnly ? "ON (SQQQ only with QQQ below its 200-day average, else BIL)" : "off"],
+      ["Bear-market target filter", p.bearShortOnly ? "ON (SQQQ below the QQQ 200-day average, else BIL. No forced exit between rebalances.)" : "off"],
       ["Anchor income", p.jepqRouteIncome ? "swept into TQQQ" : "kept in anchor"],
+      ["Tax method",p.accountType==="taxable"?taxMethod:"No tax modeled"],
       ["Account / taxes", p.accountType === "taxable" ? "Taxable (ST " + p.stRate + "%, LT " + p.ltRate + "%, income " + p.incomeRate + "%)" : "Tax-advantaged (no tax)"],
       ["Costs", p.tradingCostBps + " bps/rebalance" + (p.extraMgmtFeePct > 0 ? ", " + p.extraMgmtFeePct + "%/yr fee" : "")]
     ];
@@ -729,7 +771,7 @@
       ["Beta / Alpha vs QQQ", num(m.beta) + " / " + pct(m.alpha)],
       ["Best / worst year", pct(m.bestYear) + " / " + pct(m.worstYear)]
     ];
-    if (taxable) { rows.push(["Pretax CAGR / tax drag", pct(lastRun.cur.mPre.cagr) + " / " + pct(lastRun.cur.mPre.cagr - m.cagr)]); rows.push(["Total taxes / % short-term", moneyShort(lastRun.cur.bt.tax.total) + " / " + pct(lastRun.cur.bt.tax.pctShortTerm)]); }
+    if (taxable) { rows.push(["Pretax CAGR / tax drag", pct(lastRun.cur.mPre.cagr) + " / " + pct(lastRun.cur.mPre.cagr - m.cagr)]); rows.push(["Paid / accrued",moneyShort(lastRun.cur.bt.tax.paid)+" / "+moneyShort(lastRun.cur.bt.tax.accrued)],["Total taxes / % short-term", moneyShort(lastRun.cur.bt.tax.total) + " / " + pct(lastRun.cur.bt.tax.pctShortTerm)]); }
     return rows;
   }
   function buildMd() {
@@ -738,7 +780,7 @@
     return "# Leveraged Rotation Strategy - configuration\n\n_Generated " + new Date().toLocaleString() + " from the dashboard._\n\n## Plain-English rules\n\n" + sum +
       "\n\n## Parameters\n\n| Setting | Value |\n|---|---|\n" + tbl(reportRows(p)) +
       "\n\n## Backtest results (" + p.startDate + " to " + p.endDate + ")\n\n| Metric | Value |\n|---|---|\n" + tbl(metricRows()) +
-      "\n\n> Anchors before launch use a calibrated proxy. Taxes are modeled (average-cost, yearly). Educational backtest - not investment advice.\n\n<!-- machine-readable; do not edit -->\n```json\n" + JSON.stringify(p) + "\n```\n";
+      "\n\n> Anchors before launch use a calibrated proxy. Taxes are modeled using first-in, first-out lots. Educational backtest - not investment advice.\n\n<!-- machine-readable; do not edit -->\n```json\n" + JSON.stringify(p) + "\n```\n";
   }
   function exportMarkdown() {
     const blob = new Blob([buildMd()], { type: "text/markdown" });
@@ -804,15 +846,18 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     const sel = alertSel();
     const chosen = versions.filter(v => sel[v.id] !== false);
     if (!chosen.length) { setNL("Tick at least one saved version to monitor.", true); return; }
+    if(chosen.some(v=>settingsProblem({...DEFAULTS,...v.params})))return setNL("Invalid alert settings.",true);
     const arr = chosen.map(v => ({ id:v.id, name: v.name, alert: true, params: { ...DEFAULTS, ...v.params } }));
     const blob = new Blob([JSON.stringify(arr, null, 2)], { type: "application/json" });
     const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "strategies.json"; a.click();
     setNL("Exported strategies.json with " + arr.length + " strategy(ies): " + arr.map(s => s.name).join(", ") + ". Commit it as alerts/strategies.json — each gets its own name-tagged alert.");
   }
   async function pushAlertStrategies() {
+    if(settingsProblem(readParams()))return;
     const st = $("alertCfgStatus");
     const sel = alertSel();
     const chosen = versions.filter(v => sel[v.id] !== false).map(v => ({ id:v.id, name: v.name, alert: true, params: { ...DEFAULTS, ...v.params } }));
+    if(chosen.some(v=>settingsProblem(v.params)))return setNL("Correct invalid version settings before publishing.",true);
     if (!paperCfg.url) { if (st) { st.innerHTML = "Selected on this device. Connect your Worker in the Paper section to auto-apply (or use Export below)."; st.style.color = "var(--amber)"; } return; }
     if (st) { st.innerHTML = "Saving to Worker&hellip;"; st.style.color = "var(--muted)"; }
     try { await paperFetch("/config", { method: "POST", body: JSON.stringify({ alertStrategies: chosen }) }); alertDifference(); }
@@ -881,7 +926,10 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     return workerActive&&{name:workerActive.name,params:{...DEFAULTS,...workerActive.params,endDate:D.dates.at(-1)}};
   }
   async function pushActiveStrategy() {
+    if(settingsProblem(readParams()))return;
     const a = localSelection(); if(!a)return;
+    const issue=settingsProblem({...DEFAULTS,...a.params});
+    if(issue)return setPaperStatus(issue,true);
     if (!paperCfg.url) { setPaperStatus("Active strategy set locally: " + a.name + ". Connect the Worker to auto-apply to scheduled rebalancing.", false); return; }
     try { await paperFetch("/config", { method: "POST", body: JSON.stringify({ activeStrategy: { id:a.id, name: a.name, params: a.params } }) }); setPaperStatus("Active strategy saved to Worker: " + a.name + " — used by the manual button and the scheduled rebalance."); }
     catch (e) { setPaperStatus("Set locally; couldn't reach Worker: " + e.message, true); }
@@ -1201,7 +1249,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
       const what = r.status === "skipped-cadence" ? "no trade (not a rebalance day for this strategy's cadence)"
         : (r.plan && r.plan.skipped) ? "no trade — within the " + Math.round((r.band || 0) * 100) + "% band (drift " + (Math.round((r.drift || 0) * 1000) / 10) + "%)"
         : (orders.length ? "would place: " + orders.join("; ") : "no orders needed");
-      setPaperStatus("<b>Preview (" + (r.strategy || "active strategy") + ")</b>: signal from the " + r.signalDate + " close (" + r.source + "), target " + fmtTargets(r.targets) + " &rarr; " + what + ". Nothing was submitted.", false);
+      setPaperStatus("<b>Preview (" + (r.strategy || "active strategy") + ")</b> for " + r.session + " using the " + r.signalDate + " close (" + r.source + "), target " + fmtTargets(r.targets) + " &rarr; " + what + ". Nothing was submitted.", false);
     } catch (e) { setPaperStatus("Preview unavailable: " + e.message + " (deploy the updated Worker: npx wrangler deploy).", true); }
   }
 
@@ -1244,6 +1292,9 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     restore(); let _theme = false; try { _theme = localStorage.getItem("lrs_theme") === "dark"; } catch (e) {} applyTheme(_theme); buildControls(); updateSummary(); renderAlerts(); loadPaperCfg(); renderPaperPanel();
     $("themeToggle").onclick = () => applyTheme(!document.body.classList.contains("dark"));
     $("btnRun").onclick = run;
+    document.addEventListener("input",ev=>{
+      if(ev.target.matches("input[type=number][id^=c_],[data-lk]")&&settingsProblem(readParams()))run();
+    });
     $("btnSave").onclick = saveVersion;
     $("btnUpdate").onclick = updateVersion;
     if (editingVersionId && versions.find(v => v.id === editingVersionId)) { $("btnUpdate").style.display = ""; $("btnUpdate").textContent = "Update version"; }
@@ -1276,7 +1327,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
       ready: backup.ready,
       token: () => $("paperToken").value.trim(),
       read: () => ({
-        params: readParams(), theme: document.body.classList.contains("dark") ? "dark" : "light",
+        params: checkedSettings(), theme: document.body.classList.contains("dark") ? "dark" : "light",
         auto: $("backupAuto").checked, compare, alerts: alertSel(), editing: editingVersionId || null,
         active: paperCfg.activeId || null, defaultVersion: localStorage.getItem("lrs_default_version"),
         throughLatest: $("throughLatest").checked, logScale: $("logScale").checked, chart: currentChartType

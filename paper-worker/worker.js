@@ -149,19 +149,30 @@ export async function autoRebalance(env, opts = {}) {
       return {...entry,status:"already-ran"};
     if (!opts.dry && !opts.force && runs.some(r => r.session === today && !r.dry && r.status !== "error")) return { ...entry, status: "already-ran" };
     const { days } = await tradingDays(env, now);
-    if (!days.includes(today)) return { ...entry, status: "not-a-trading-day" };   // weekends/holidays: nothing logged
-    const prev = days.filter(d => d < today).pop();
+    let executionDay=today;
+    if(entry.dry){
+      const clock=await alpaca(env,"/v2/clock");
+      if(clock.is_open===false){
+        const next=Date.parse(clock.next_open);
+        if(!Number.isFinite(next)||next<=now.getTime())throw Error("No verified next market open");
+        executionDay=etDate(next);
+        entry.session=executionDay;
+      }else if(clock.is_open!==true)throw Error("Invalid market clock");
+    }
+    if(executionDay===today&&!days.includes(today))return {...entry,status:"not-a-trading-day"};
+    const prev=days.filter(d=>d<executionDay).at(-1);
+    if(!prev)throw Error("Missing prior session");
     const cfg = await readConfig(env), act = cfg.activeStrategy;
     if (!act || !act.params) throw new Error("No active strategy saved on the Worker — choose one in the dashboard's Paper panel.");
     if (isSameDay(act.params)) return { ...entry, status: "same-day-strategy" };   // traded by closeRebalance instead
     const p = { ...ENGINE_DEFAULTS, ...act.params };
     entry.strategy = act.name || "Active";
-    const s = await loadSeries(env, today, prev,[p],days);
+    const s = await loadSeries(env, executionDay, prev,[p],days);
     entry.signalDate = s.dates[s.dates.length - 1]; entry.source = s.source;
     const tw = computeTarget(s, p);
     entry.h = Math.round(tw.h * 1000) / 1000; entry.flags = { safety: !!tw.safety, whipsaw: !!tw.whip, vetoed: !!tw.vetoed };
     entry.targets = toTargets(tw, p.anchorKey);
-    if (!cadenceDue(p.rebalance, today, entry.signalDate)) entry.status = "skipped-cadence";
+    if (!cadenceDue(p.rebalance, executionDay, entry.signalDate)) entry.status = "skipped-cadence";
     else {
       const r = await executeRebalance(env, entry.targets, bandFor(p), entry.dry, today, cfg.revision, entry,cfg.executionRevision);
       if(r.managed)return {...entry,...r};
@@ -221,27 +232,33 @@ export async function closeRebalance(env, opts = {}) {
     const clock = await alpaca(env, "/v2/clock");
     const w = closeWindow(clock, now.getTime());
     entry.minutesToClose = Math.round(w.mins);
-    if (!opts.force && !w.inWindow) return { ...entry, status: "outside-window" };
+    if (!opts.force && !w.inWindow && !(entry.dry && clock.is_open===false)) return { ...entry, status: "outside-window" };
     lastChance = w.mins <= 11 || !!opts.force;
-    const { days,calendar } = await tradingDays(env, now);
+    const { days } = await tradingDays(env, now);
     const prev = days.filter(d => d < today).pop();
     const p = { ...ENGINE_DEFAULTS, ...act.params };
-    let s;
-    try { s = await loadSeriesIntraday(env, today, prev, now.getTime(),days,p); }
-    catch (e) {
-      if (!entry.dry || clock.is_open!==false) throw e;
-      const close=calendar.find(x=>x.date===today)?.close;
-      const time=now.toLocaleTimeString("en-GB",{timeZone:"America/New_York",hour:"2-digit",minute:"2-digit"});
-      const last=close&&time>=close.slice(0,5)?today:prev;
-      s=await loadSeries(env,last+"~",last,[p],days);
+    let s, executionDay=today, prior=prev;
+    if(clock.is_open===false){
+      if(!entry.dry)return {...entry,status:"outside-window"};
+      const next=Date.parse(clock.next_open);
+      if(!Number.isFinite(next)||next<=now.getTime())throw Error("No verified next market open");
+      executionDay=etDate(next);
+      prior=days.filter(day=>day<executionDay).at(-1);
+      if(!prior)throw Error("Missing prior session");
+      s=await loadSeries(env,prior+"~",prior,[p],days);
       s.source+=" (validated completed session)";
+      entry.session=executionDay;
+      delete entry.minutesToClose;
+    }else{
+      if(clock.is_open!==true)throw Error("Invalid market clock");
+      s=await loadSeriesIntraday(env,today,prev,now.getTime(),days,p);
     }
     entry.signalDate = s.source === "yahoo-intraday" ? today + " (live, ~" + entry.minutesToClose + " min before close)" : s.dates[s.dates.length - 1];
     entry.source = s.source;
     const tw = computeTarget(s, p);
     entry.h = Math.round(tw.h * 1000) / 1000; entry.flags = { safety: !!tw.safety, whipsaw: !!tw.whip, vetoed: !!tw.vetoed };
     entry.targets = toTargets(tw, p.anchorKey);
-    if (!cadenceDue(p.rebalance, today, prev)) entry.status = "skipped-cadence";
+    if (!cadenceDue(p.rebalance, executionDay, prior)) entry.status = "skipped-cadence";
     else {
       const r = await executeRebalance(env, entry.targets, bandFor(p), entry.dry, today, cfg.revision, entry,cfg.executionRevision);
       if(r.managed)return {...entry,...r};

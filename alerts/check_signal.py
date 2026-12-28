@@ -350,6 +350,13 @@ def evaluate(p, dates, tq, vx, hi, lo, cl, qq=None, at_index=None):
           + (" · OVERSOLD-VETO" if tw['vetoed'] else ""))
     return dates[i], tw, bd
 
+def allocation_change(tw, previous, params):
+    target = {key: tw[key] for key in ("tqqq", "sqqq", "jepq", "tlt", "bil")}
+    drift = sum(abs(value - previous.get(key, 0)) for key, value in target.items())
+    threshold = float(params.get("rebalanceBand", 5)) / 100 if params.get("rebalance") == "signal" else 0.005
+    return target, drift, threshold, drift > threshold + 1e-10
+
+
 def main():
     args = sys.argv[1:]; force = "--force" in args; dry = "--dry-run" in args
     data_file = args[args.index("--data")+1] if "--data" in args else None
@@ -394,11 +401,8 @@ def main():
                     sstate.pop(alias,None)
         else:
             name+=f" [{s['id']}]"
-        tgt = {k: round(tw[k],4) for k in ("tqqq","sqqq","jepq","tlt","bil")}
         prev = prior or {}; pw_ = prev.get("target", {})
-        drift = sum(abs(tgt[k]-pw_.get(k,0)) for k in tgt)
-        thr = (float(p.get("rebalanceBand", 5)) / 100) if p.get("rebalance") == "signal" else 0.005
-        changed = drift > thr + 1e-10
+        tgt, drift, thr, changed = allocation_change(tw, pw_, p)
         head = "Whipsaw → TLT" if tw["whip"] else tw["state"]
         tag = f"{name}  [{int(p['enginePct'])}% engine / {alab} anchor]"
         print(f"[{name}] as of {asof}: {head} (score {tw['h']:.2f}) -> {pctw(tw,alab)}  changed={changed} (drift {drift:.3f} vs threshold {thr:.3f})")

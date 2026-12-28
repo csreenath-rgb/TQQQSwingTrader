@@ -184,8 +184,8 @@
     return ret.map((day, i) => i < 21 ? 0 :
       clip(LATE * LATE * day + LATE * Math.sqrt(1 - LATE * LATE) * std(ret.slice(i - 20, i)) * lateDraw(data.dates[i], path), -0.12, 0.12));
   }
-  // Target as the Worker sees it: today's close replaced by the price before a late move of `e`. ADX and VIX stay at
-  // their end-of-day values (no intraday history for them).
+  // Target as the Worker sees it: today's close replaced by the price before a late move of `e`. Use prior completed
+  // ADX and VIX because historical intraday readings are unavailable.
   function provisionalTarget(i, e, ind, data, p) {
     const px = data.tqqq, price = px[i] / (1 + e), ch = price - px[i - 1], w = p.rsiWindow, ew = p.erWindow || 10;
     const sma = ind.sma[i] + (price - px[i]) / p.smaWindow;
@@ -194,9 +194,9 @@
     rets.push(price / px[i - 1] - 1);
     let path = Math.abs(ch); for (let k = i - ew + 1; k < i; k++) path += Math.abs(px[k] - px[k - 1]);
     const one = { sma: [sma], rsi: [l === 0 ? 100 : 100 - 100 / (1 + g / l)], vol: [std(rets) * Math.sqrt(252) * 100],
-      adx: [ind.adx[i]], er: [path === 0 ? 0 : Math.abs(price - px[i - ew]) / path], below: [isBelow(price, sma, ind.below[i - 1], p.trendBuffer)] };
+      adx: [ind.adx[i-1]], er: [path === 0 ? 0 : Math.abs(price - px[i - ew]) / path], below: [isBelow(price, sma, ind.below[i - 1], p.trendBuffer)] };
     if (p.bearShortOnly) { const q = data.qqq[i] / (1 + e / 3); one.bear = [q < ind.qqqSma[i] + (q - data.qqq[i]) / BEAR_WINDOW]; }
-    return targetWeights(0, one, { tqqq: [price], vix: [data.vix[i]] }, p);
+    return targetWeights(0, one, { tqqq: [price], vix: [data.vix[i-1]] }, p);
   }
 
   function weightDrift(actual, target) {
@@ -221,16 +221,15 @@
 
   const warmup=p=>Math.max(p.smaWindow, p.rsiWindow, p.volWindow, 2 * (p.adxWindow || 14), p.erWindow || 10, p.bearShortOnly ? BEAR_WINDOW : 0) + 1;
   // closeFill "realistic" (same-day strategies only) replays the window over LATE_PATHS simulated late moves and
-  // returns the run with the median ending value; `lateRange` holds the lowest and highest. Otherwise exact closes.
+  // plots the same date-seeded path regardless of the end date; `lateRange` holds the lowest and highest. Otherwise exact closes.
   function runBacktest(data, p) {
     if (p.bearShortOnly && !(data.qqq && data.anchors && data.anchors.bil)) return { error: "Bear-market-only shorting needs QQQ and BIL prices." };
     const ind = signalIndicators(data, p);
     if (p.executeTiming !== "sameClose" || p.closeFill !== "realistic") return simulate(data, p, ind, null);
     const runs = [];
     for (let k = 0; k < LATE_PATHS; k++) { const r = simulate(data, p, ind, lateFor(data, k)); if (r.error) return r; runs.push(r); }
-    const end = r => r.equity[r.equity.length - 1];
-    runs.sort((a, b) => end(a) - end(b));
-    return { ...runs[LATE_PATHS >> 1], lateRange: { paths: LATE_PATHS, low: end(runs[0]), high: end(runs[LATE_PATHS - 1]) } };
+    const ends=runs.map(r=>r.equity.at(-1));
+    return { ...runs[0], lateRange: { paths: LATE_PATHS, path: 0, low: Math.min(...ends), high: Math.max(...ends) } };
   }
   const lateCache = new WeakMap();   // price series -> late moves per path (the dashboard re-runs on every edit)
   function lateFor(data, k) {
@@ -270,10 +269,11 @@
     const units=Object.fromEntries(ASSETS.map(a=>[a,0]));
     let tradeDay=data.dates[i0], sweepCount=0, sweepCost=0;
     let yrST = 0, yrLT = 0, yrInc = 0, stCarry = 0, ltCarry = 0, totTax = 0, totST = 0, totLT = 0, totInc = 0;
-    const yearTax = {}, yearEndV = {};
+    const equityAT=[];
+    let investedScale=1, accrued=0;
 
     let V = p.initialCapital;
-    let tw = targetWeights(Math.max(0, i0 - lag), ind, data, p);
+    let tw = late ? provisionalTarget(i0,late[i0],ind,data,p) : targetWeights(Math.max(0, i0 - lag), ind, data, p);
     let hold = { tqqq: V * tw.tqqq, sqqq: V * tw.sqqq, jepq: V * tw.jepq, tlt: V * tw.tlt, bil: V * tw.bil };
     for (const a of ASSETS) if(hold[a]>0){
       units[a]=hold[a];lots[a].push({date:tradeDay,qty:hold[a],price:1});
@@ -288,6 +288,11 @@
       if(signal.whip)whipDays++;
       dates.push(data.dates[ptr]); equity.push(V);
       const wv = { tqqq: hold.tqqq / V, sqqq: hold.sqqq / V, jepq: hold.jepq / V, tlt: hold.tlt / V, bil: hold.bil / V };
+      // One BIL order, two economic allocations. Both portions drift together.
+      if(p.anchorKey==="bil" && tw.jepq>0){
+        wv.bil=wv.jepq*Math.max(0,tw.jepq-tw.anchorW)/tw.jepq;
+        wv.jepq-=wv.bil;
+      }
       wHist.push(wv); sqqqExpSum += wv.sqqq; tltExpSum += wv.tlt; bilExpSum += wv.bil;
       if (wv.sqqq > 0.001 || wv.tlt > 0.001 || wv.bil > 0.001) hedgedDays++;
     }
@@ -388,19 +393,27 @@
       maybeRebalance(i, i);
       hold.tqqq *= up; hold.sqqq *= dn; V = total();
     }
-    function finalizeYear(y) {
+    function accountForTax(i) {
       let stNet = yrST + stCarry, ltNet = yrLT + ltCarry;
-      if(stNet * ltNet < 0) { const offset = Math.min(Math.abs(stNet), Math.abs(ltNet)); stNet -= Math.sign(stNet)*offset; ltNet -= Math.sign(ltNet)*offset; } let stTax = 0, ltTax = 0;
-      if (stNet < 0) stCarry = stNet; else { stTax = stNet * stRate; stCarry = 0; }
-      if (ltNet < 0) ltCarry = ltNet; else { ltTax = ltNet * ltRate; ltCarry = 0; }
-      const incTax = Math.max(0, yrInc) * incRate;
-      const tax = taxOn ? (stTax + ltTax + incTax) : 0;
-      yearTax[y] = (yearTax[y] || 0) + tax; yearEndV[y] = V;
+      if(stNet * ltNet < 0) { const offset = Math.min(Math.abs(stNet), Math.abs(ltNet)); stNet -= Math.sign(stNet)*offset; ltNet -= Math.sign(ltNet)*offset; }
+      const liability=taxOn ? (Math.max(0,stNet)*stRate+Math.max(0,ltNet)*ltRate+Math.max(0,yrInc)*incRate) : 0;
+      accrued=liability*investedScale;
+      equityAT.push(V*investedScale-accrued);
+      // A reporting cutoff does not settle tax. Transfer accrued amounts only
+      // at a calendar boundary and scale subsequent investments by the payment.
+      const date=data.dates[i];
+      const settled=date.endsWith("-12-31")||(data.dates[i+1]&&yearOf(data.dates[i+1])!==yearOf(date));
+      if(!settled && i!==i1)return;
+      if(settled){
+        investedScale=V>0?equityAT.at(-1)/V:0;
+        totTax+=accrued;accrued=0;
+        stCarry=Math.min(0,stNet);ltCarry=Math.min(0,ltNet);
+      }
       totST += Math.max(0, yrST); totLT += Math.max(0, yrLT); totInc += Math.max(0, yrInc);
       yrST = 0; yrLT = 0; yrInc = 0;
     }
 
-    record();
+    accountForTax(i0);record();
     rebalEvents.push({ date: data.dates[i0], ...tw }); hHist.push({ date: data.dates[i0], h: tw.h });
 
     for (let i = i0 + 1; i <= i1; i++) {
@@ -408,32 +421,14 @@
       if (sameClose) { grow(i); if (late) nearClose(i); else maybeRebalance(i, i); }
       else if (hasOpen) { overnight(i); maybeRebalance(i, i - 1); grow(i, true); }
       else { maybeRebalance(i, i - 1); grow(i); }
-      const y = yearOf(data.dates[i]);
-      const nextY = (i + 1 <= i1) ? yearOf(data.dates[i + 1]) : null;
-      if (nextY !== null && nextY !== y) finalizeYear(y);
+      accountForTax(i);
       ptr = i; record();
-    }
-    finalizeYear(yearOf(data.dates[i1]));
-
-    // after-tax equity (taxes deducted as a fraction at each year-end)
-    const effRate = {};
-    for (const y in yearTax) effRate[y] = yearEndV[y] > 0 ? yearTax[y] / yearEndV[y] : 0;
-    const equityAT = [equity[0]]; let vat = equity[0];
-    for (let k = 1; k < equity.length; k++) {
-      vat *= equity[k] / equity[k - 1];
-      const y = yearOf(dates[k]); const yn = (k + 1 < dates.length) ? yearOf(dates[k + 1]) : null;
-      if ((yn !== null && yn !== y) || k === equity.length - 1) {
-        const paid = vat * (effRate[y] || 0);
-        totTax += paid;
-        vat -= paid;
-      }
-      equityAT.push(vat);
     }
 
     const days = dates.length;
     return {
       dates, equity, equityAT, wHist, hHist, rebalEvents, ind, i0, i1, anchorFallbackDays, anchorKey: p.anchorKey || "jepq",
-      tax: { on: taxOn, total: totTax, stGains: totST, ltGains: totLT, income: totInc,
+      tax: { on: taxOn, total: totTax+accrued, paid:totTax, accrued, stGains: totST, ltGains: totLT, income: totInc,
              afterTaxFinal: equityAT[equityAT.length - 1], pctShortTerm: (totST + totLT) > 0 ? totST / (totST + totLT) : 0 },
       stats: { sweepCount, sweepCost, evaluations, rebalCount, turnoverSum, costSum, avgSqqq: sqqqExpSum / days, avgTlt: tltExpSum / days, avgBil: bilExpSum / days,
                pctHedged: hedgedDays / days, vetoDays, safetyDays, whipDays }

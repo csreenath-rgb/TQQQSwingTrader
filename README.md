@@ -1,5 +1,15 @@
 # Leveraged Rotation Strategy — Backtest Dashboard & Live Alerts
 
+## Review of f309860 · 28 December 2026
+
+- Cancellation freezes further submissions while accepted tickets remain monitored. Changed fill quantities create progress records without extra messages. Closed previews use the broker's next opening session and the latest complete signal. Missing intraday ranges cannot be repaired with a single quote.
+- Invalid controls block simulation, saving, publishing and export. Manual alerts compare the full target weights. The displayed percentages are rounded only for presentation.
+- The bear-market filter applies at target evaluation. Existing holdings can persist between evaluations or inside the drift band. BIL hedge and anchor allocations are shown separately while execution combines them.
+- The near-close chart uses path zero of 15 seeded simulations and displays the range across the 15 paths. Historical decisions approximate ADX and VIX using the preceding session. They do not reconstruct observed intraday quotes.
+- Taxable performance subtracts daily outstanding tax on realized gains and income. Modeled year-end payments reduce invested capital. Selecting an earlier end date does not cause payment.
+
+Regression coverage is in `test/followup.test.mjs`, `test/recovery.test.mjs`, the engine and dashboard suites and `test/test_notify.py`. Exercise order paths only with simulated accounts for release verification.
+
 ## Follow-up to the review of da97f85
 
 1. Recovery keeps replacement tickets under read-only observation, checks quick fills up to twice and pages through outstanding sessions. An unfinished plan after close remains frozen for review. No new order is authorized by a dashboard read.

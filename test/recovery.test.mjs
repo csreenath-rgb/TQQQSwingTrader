@@ -82,6 +82,19 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
       return f;
     }
     const split=[{symbol:"TQQQ",weight:.85},{symbol:"JEPQ",weight:.15}];
+    await t.test("pending cancellation freezes sibling sales while the ticket is tracked",async()=>{
+      for(const outcome of ["canceled","filled"]){
+        const f=await fixture();f.qty.JEPQ=10;f.status="pending_cancel";
+        const j=await f.begin();
+        assert.equal(j.status,"review");assert.equal(j.monitoring,true);
+        assert.equal(f.orders.length,1);
+        Object.assign(f.orders[0],{status:outcome,filled_qty:outcome==="filled"?10:0});
+        await f.tick();await f.tick();
+        const final=(await tracking(db)).latest;
+        assert.equal(final.results[0].status,outcome);
+        assert.equal(final.monitoring,false);assert.equal(f.orders.length,1);
+      }
+    });
     await t.test("pending replacement stays frozen through the successor fill",async()=>{
       const f=await fixture();f.status="pending_replace";
       const j=await f.begin();assert.equal(j.monitoring,true);assert.equal(j.status,"review");
@@ -162,6 +175,9 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
       Object.assign(f.orders[0],{status:"partially_filled",filled_qty:3});
       f.qty.SQQQ=7;f.cash=300;
       await f.tick();assert.equal(f.orders.length,1);
+      await f.tick();
+      Object.assign(f.orders[0],{filled_qty:5});f.qty.SQQQ=5;f.cash=500;
+      await f.tick();
       f.sell();await Promise.all([f.tick(),f.tick()]);
       assert.equal(f.orders.length,2);assert.equal(f.orders[1].notional,1050);
       Object.assign(f.orders[1],{status:"partially_filled",filled_qty:2});f.qty.TQQQ=2;f.cash=850;
@@ -172,7 +188,8 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
       assert.deepEqual(f.notices,["pending-sales","pending-buys","filled"]);
       const log=await (await mf.dispatchFetch(site+"runs",{headers:{"x-access-token":"mock"}})).json();
       assert.equal(log.recovery.active,false);
-      assert.deepEqual(log.runs.map(x=>x.status),[...f.notices].reverse());
+      assert.deepEqual(log.runs.filter(x=>!x.progressOnly).map(x=>x.status),[...f.notices].reverse());
+      assert.deepEqual(log.runs.filter(x=>x.progressOnly).map(x=>x.results.find(a=>a.status==="partially_filled").filled),[2,5,3]);
     });
     await t.test("stale revision cannot reserve a session or place a sale",async()=>{
       const f=await fixture();
@@ -261,10 +278,10 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
       await db.prepare("UPDATE paper_config SET body=?").bind(JSON.stringify({activeStrategy:strategy})).run();
       const env={OWNER:db,CONFIG:await mf.getKVNamespace("CONFIG"),ALPACA_BASE:"https://broker.test",ALPACA_KEY:"x",ALPACA_SECRET:"x"};
       env.DATA_URL="mock";
-      let staleQqq=false,marketOpen=true; const asked=new Set();
+      let staleQqq=false,marketOpen=true,nextOpen=today+"T18:30:00Z",missing=false; const asked=new Set();
       const chart=(name,close,adj,hi=close,lo=close)=>({chart:{result:[{timestamp:days.map(x=>Date.parse(x+"T15:00:00Z")/1000),
         meta:{regularMarketPrice:close.at(-1),regularMarketTime:now/1000-(name==="QQQ"&&staleQqq?7200:60)},
-        indicators:{quote:[{close,high:hi,low:lo,open:close}],adjclose:[{adjclose:adj}]}}]}});
+        indicators:{quote:[{close,high:missing&&name==="TQQQ"?[...hi.slice(0,-1),null]:hi,low:lo,open:close}],adjclose:[{adjclose:adj}]}}]}});
       const tail=k=>d[k].slice(-621);
       const answer=url=>{
         if(url==="mock")return Object.fromEntries(["dates","tqqq","tqqq_close","tqqq_high","tqqq_low","vix","qqq"].map(k=>[k,d[k].slice(0,-1)]));
@@ -272,7 +289,7 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
           const name=decodeURIComponent(url).match(/chart\/([^?]+)/)[1]; asked.add(name);
           return name==="TQQQ"?chart(name,tail("tqqq_close"),tail("tqqq"),tail("tqqq_high"),tail("tqqq_low")):chart(name,tail(name==="QQQ"?"qqq":"vix"),tail(name==="QQQ"?"qqq":"vix"));
         }
-        if(url.includes("/v2/clock"))return {is_open:marketOpen,timestamp:new Date(now).toISOString(),next_open:today+"T14:30:00Z",next_close:today+"T18:00:00Z"};
+        if(url.includes("/v2/clock"))return {is_open:marketOpen,timestamp:new Date(now).toISOString(),next_open:nextOpen,next_close:today+"T18:00:00Z"};
         if(url.includes("/v2/calendar"))return days.map(date=>({date,open:"09:30",close:"16:00"}));
         if(url.includes("/v2/account"))return {equity:"1000",cash:"1000",trading_blocked:false,account_blocked:false};
         return [];
@@ -291,10 +308,25 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
       assert(asked.has("QQQ")&&alert.messages.length===1&&!alert.failures,JSON.stringify(alert));
       staleQqq=true;
       assert.equal((await worker.exports.closeRebalance(env,{dry:true,now})).status,"error");
-      marketOpen=false;
+      staleQqq=false;missing=true;
+      assert.equal((await worker.exports.closeRebalance(env,{dry:true,now})).status,"error");
+      missing=false;marketOpen=false;asked.clear();
       const preview=await worker.exports.closeRebalance(env,{dry:true,force:true,now});
       assert.equal(preview.signalDate,days.at(-2),JSON.stringify(preview));
       assert.match(preview.source,/validated completed session/);
+      assert.equal(asked.size,0);
+      nextOpen="2026-12-28T14:30:00Z";
+      strategy.params.rebalance="weekly";
+      await db.prepare("UPDATE paper_config SET body=?").bind(JSON.stringify({activeStrategy:strategy})).run();
+      const weekend=await worker.exports.closeRebalance(env,{dry:true,force:true,now:Date.parse("2026-12-26T16:00Z")});
+      assert.equal(weekend.session,"2026-12-28");
+      assert.equal(weekend.signalDate,today);
+      assert.equal(weekend.status,"dry-run");
+      strategy.params.executeTiming="nextOpen";
+      await db.prepare("UPDATE paper_config SET body=?").bind(JSON.stringify({activeStrategy:strategy})).run();
+      const opening=await worker.exports.autoRebalance(env,{dry:true,now:Date.parse("2026-12-26T16:00Z")});
+      assert.equal(opening.session,weekend.session);
+      assert.equal(opening.signalDate,today);assert.equal(opening.status,"dry-run");
     });
     for(const issue of ["foreign","closed","revision","rejected","unexplained holdings"]){
       await t.test(issue+" blocks purchases",async()=>{

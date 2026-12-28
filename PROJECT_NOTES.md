@@ -44,17 +44,17 @@ and trades on Alpaca **paper** money.
 - Trend buffer (Dec 2026, `trendBuffer` %, default 0 = off, max 8): the "price below its average" flag flips only when
   TQQQ is more than that far past the average on the other side. The Worker stores no state: it rebuilds the flag from
   about 620 sessions of history (`yahooJSON` 900 calendar days, `signal_tail.json` 620 rows). Tested equal to full history.
-- Short only in bear markets (Dec 2026, `bearShortOnly`, default off): SQQQ is held only while QQQ is below its 200-day
-  average; otherwise that share goes to T-bills (BIL). Takes precedence over the VIX switch; the whipsaw filter still
+- Short only in bear markets (Dec 2026, `bearShortOnly`, default off): new targets use SQQQ only below the QQQ 200-day
+  average. Otherwise that share goes to BIL. The schedule and band still govern changes to existing positions. Takes precedence over the VIX switch; the whipsaw filter still
   comes first. The Worker then also needs a live QQQ price and refuses to trade without one
-  (the fallback `signal_tail.json` gains QQQ at the first data refresh after this change).
+  (the full dashboard dataset supplies the historical series).
 - Rebalance modes: weekly / monthly / daily / **signal**. Signal mode trades only when total weight
   drift > `rebalanceBand`%. **This band is now honored live too** (was a backtest-only bug).
 - Tax model (after-tax view, taxable account): the **strategy** realizes short/long-term gains on each
   rebalance (mostly short-term when rebalancing weekly). The **TQQQ / QQQ buy-&-hold baselines** are one lot,
   shown as the after-tax *liquidation value at every point* — short-term while held <1yr, long-term after
-  (`engine.js: buyHoldAfterTax(eq, dates, p)`). Final value / CAGR unchanged; "Total taxes paid" = the single
-  terminal sale. Display/metrics only — no live-trading impact.
+  (`engine.js: buyHoldAfterTax(eq, dates, p)`). The strategy uses FIFO lots and daily accrual with year-end settlement.
+  A chart end date does not trigger a tax payment.
 
 - Execution model (Dec 2026): `executeTiming: "nextOpen"` now fills at the **next session's open** using
   `tqqq_open` / `sqqq_open` / `tlt_open` (stored as adjusted close × same-day open/close; the anchor sleeve still
@@ -92,13 +92,13 @@ and trades on Alpaca **paper** money.
 - Near-close fills in the backtest (Dec 2026, `closeFill`: "realistic" = dashboard default, "exact" = old behaviour; also
   what the engine does if the setting is absent). Daily data has no 3:45 PM price, so the last ~20 minutes are simulated:
   the signal is computed and filled at close/(1+move), then the new holdings earn the move. 15 seeded runs; the chart
-  shows the one with the median ending value and the note under it gives the range. Size of the move = 19% of the trailing
+  shows path zero for stable history and the note gives the range. Size of the move = 19% of the trailing
   20-day daily standard deviation, fat-tailed (Student t, 5 degrees of freedom), uncorrelated with the day so far.
   Calibration on Yahoo TQQQ bars: hourly 15:30->close, 722 sessions Jan 2024-Dec 2026, ratio 0.237 (scaled by
   sqrt(20/30) = 0.19), kurtosis 10; 5-minute 15:40->close, 58 sessions Oct-Dec 2026, ratio 0.161. Simplifications:
-  VIX and ADX stay end-of-day, the anchor/TLT/BIL earn the full day before the trade, QQQ moves one third of TQQQ.
+  VIX and ADX use the previous completed session, the anchor/TLT/BIL earn the full day before the trade, QQQ moves one third of TQQQ.
   The Paper panel overlay keeps "exact" (a single simulated path over a few weeks is noise).
-- Backtest of the active strategy 2011-Dec 24 2026, pretax, realistic fills unless stated (yearly return / Sharpe / worst
+- Historical results before the fixed-path change, not current dashboard output. Backtest of the active strategy 2011-Dec 24 2026, pretax, realistic fills unless stated (yearly return / Sharpe / worst
   drop / QQQ up-down capture / trades per year): exact close 42.5% / 1.09 / -35% / 118-100 / 47; current 38.2% / 1.02 /
   -39% / 116-101 / 47 (15 runs: 32.9-42.4%); 5% buffer 41.6% / 1.06 / -37% / 121-104 / 29 (38.4-43.8%); bear-only shorts
   44.4% / 1.07 / -38% / 159-146 / 47; both 44.8% / 1.06 / -36% / 160-147 / 29. The buffer lost to the current rules in

@@ -59,6 +59,8 @@ export async function updateConfig(env:Env,input:unknown){
   }
   for(const item of [...(patch.alertStrategies??[]),...(patch.activeStrategy?[patch.activeStrategy]:[])]){
     const p=item.params;
+    if(p.initialCapital<1000||p.initialCapital>1e8)throw Error("Unsupported initial capital");
+    if(p.lookup.some((point,i)=>i>0&&point.h<=p.lookup[i-1].h))throw Error("Hedge scores must increase");
     for(const [value,min,max] of [[p.smaWindow,5,250],[p.volWindow,5,120],[p.rsiWindow,2,50],[p.adxWindow,5,50],[p.erWindow,3,40]]){
       if(!Number.isInteger(value)||value<min||value>max)throw Error("Unsupported indicator window for "+item.name);
     }
