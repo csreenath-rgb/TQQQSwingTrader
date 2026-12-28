@@ -153,6 +153,9 @@ Two implementations are kept identical: `engine.js` (backtest) and `check_signal
 - **Trade history:** Paper panel → Trade history button (Worker `/orders`, last 50).
 - **Default fallback** (if the Worker has no config): `alerts/strategy_config.json` (settable via dashboard "Export default config" + commit; optional).
 
+- **"Signed out" in the Paper panel:** dashboard sign-ins last 8 hours and the access token is never stored; sign in again. Other
+  account errors show the Worker's or Alpaca's own message. Scheduled trades and alerts do not depend on this sign-in.
+
 ## Notifications (Gmail SMTP via GitHub Actions; scheduled-only by design)
 - Scheduled auto-rebalance → email + Telegram with trade details, only when orders are actually placed.
 - Alert-settings change → "settings changed" email at the next scheduled alert run (signature compared in `state.json`).

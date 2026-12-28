@@ -57,6 +57,27 @@ test("atomic checkpoints, independent same-name alerts and bad windows",async()=
     assert.deepEqual(result.messages.map(x=>x.id),["v1","v2"]);assert.equal(result.failures.length,2);
   }finally{await mf.dispose()}
 });
+test("account errors name the cause",async()=>{
+const b=await chromium.launch({channel:"chrome",headless:true});
+try{
+ const page=await b.newPage();let reply={status:403,json:{error:"unauthorized"}};
+ await page.route("**/*",r=>{
+  const u=new URL(r.request().url());
+  if(u.hostname==="example.org")return r.fulfill({path:process.env.TEST_DASHBOARD||"index.html",contentType:"text/html"});
+  if(u.hostname!=="mock.workers.dev")return r.abort();
+  return r.fulfill({headers:{"access-control-allow-origin":"*","access-control-allow-headers":"*"},...reply});
+ });
+ await page.goto("https://example.org/");await page.fill("#paperUrl","https://mock.workers.dev");
+ const connect=async(token,expected)=>{
+  await page.fill("#paperToken",token);await page.click("#btnPaperConnect");
+  await page.waitForFunction(x=>document.querySelector("#paperStatus").textContent.includes(x),expected,{timeout:4000});
+ };
+ await connect("","Signed out. Sign in with your passkey");
+ await connect("simulated","rejected this access token");
+ reply={status:500,json:{error:"Alpaca 401 on /v2/account: <b>bad key</b>"}};
+ await connect("simulated","Account refresh failed: Alpaca 401 on /v2/account: <b>bad key</b>. Previous values may be stale.");
+}finally{await b.close()}
+});
 test("Worker selection, discrepancies, failed orders and incomplete dividends",async()=>{
 const b=await chromium.launch({channel:"chrome",headless:true});
 try{const page=await b.newPage();let orders=0,n=0,errors=[];

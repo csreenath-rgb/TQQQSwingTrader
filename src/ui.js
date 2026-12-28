@@ -919,7 +919,9 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     }
     catch (e) {
       if(generation!==accountGeneration)return false;
-      setPaperStatus("Account refresh failed. Previous values may be stale.",true);
+      const signedOut=!ownerSession()&&(!paperCfg.token||e.message==="unauthorized")||/sign in again/i.test(e.message);
+      setPaperStatus(signedOut ? (paperCfg.token&&!ownerSession() ? "The Worker rejected this access token. Check it, or sign in with your passkey." : "Signed out. Sign in with your passkey, or enter your Worker access token, then click Save &amp; connect.")
+        : "Account refresh failed: "+String(e.message||e).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"})[c])+". Previous values may be stale.",true);
       return false;
     }
   }
