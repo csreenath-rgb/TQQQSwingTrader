@@ -190,6 +190,11 @@
     let ptr = i0;
 
     function record() {
+      // Count closing signals once per session regardless of execution timing or turnover.
+      const signal=targetWeights(ptr,ind,data,p);
+      if(signal.vetoed)vetoDays++;
+      if(signal.safety)safetyDays++;
+      if(signal.whip)whipDays++;
       dates.push(data.dates[ptr]); equity.push(V);
       const wv = { tqqq: hold.tqqq / V, sqqq: hold.sqqq / V, jepq: hold.jepq / V, tlt: hold.tlt / V };
       wHist.push(wv); sqqqExpSum += wv.sqqq; tltExpSum += wv.tlt;
@@ -208,7 +213,6 @@
       const cost = V * turnover * bps; V -= cost; turnoverSum += turnover; costSum += cost; rebalCount++;
       for (const a of ASSETS) { const target = V * t[a]; const d = target - hold[a]; if (d > 0) buyAsset(a, d); else if (d < 0) sellAsset(a, -d); }
       tw = t; rebalEvents.push({ date: data.dates[di], ...t }); hHist.push({ date: data.dates[di], h: t.h });
-      if (t.vetoed) vetoDays++; if (t.safety) safetyDays++; if (t.whip) whipDays++;
     }
     function maybeRebalance(i, sigIdx) {
       const periodic = (p.rebalance === "daily") ||
@@ -230,7 +234,13 @@
     const PX = { tqqq: data.tqqq_px || data.tqqq, sqqq: data.sqqq_px || data.sqqq, tlt: data.tlt_px || data.tlt };
     const OPX = { tqqq: data.tqqq_open_px || data.tqqq_open, sqqq: data.sqqq_open_px || data.sqqq_open, tlt: data.tlt_open_px || data.tlt_open };
     const anchorRet = data.anchor_px || anchorSeries;
+    const openRatio=data.anchorOpenRatio?.[p.anchorKey||"jepq"];
+    let anchorOpen=null, anchorFallbackDays=0;
     function overnight(i) {
+      const ratio=openRatio?.[data.dates[i]];
+      anchorOpen=Number.isFinite(ratio)&&ratio>0 ? anchorRet[i]*ratio : null;
+      if(anchorOpen==null)anchorFallbackDays++;
+      else hold.jepq*=anchorOpen/anchorRet[i-1];
       hold.tqqq *= OPX.tqqq[i] / PX.tqqq[i - 1];
       hold.sqqq *= OPX.sqqq[i] / PX.sqqq[i - 1];
       hold.tlt  *= OPX.tlt[i]  / PX.tlt[i - 1];
@@ -241,7 +251,7 @@
       hold.sqqq *= PX.sqqq[i] / (fromOpen ? OPX.sqqq[i] : PX.sqqq[i - 1]);
       hold.tlt  *= PX.tlt[i]  / (fromOpen ? OPX.tlt[i]  : PX.tlt[i - 1]);
       for (const a of ASSETS) age[a] += 1;
-      const totR = anchorRet[i] / anchorRet[i - 1] - 1;
+      const totR = anchorRet[i] / (fromOpen && anchorOpen!=null ? anchorOpen : anchorRet[i-1]) - 1;
       if (p.jepqRouteIncome) {
         const opening = hold.jepq;
         const priceR = totR - dailyYield; hold.jepq *= (1 + priceR);
@@ -267,7 +277,6 @@
 
     record();
     rebalEvents.push({ date: data.dates[i0], ...tw }); hHist.push({ date: data.dates[i0], h: tw.h });
-    if (tw.vetoed) vetoDays++; if (tw.safety) safetyDays++; if (tw.whip) whipDays++;
 
     for (let i = i0 + 1; i <= i1; i++) {
       if (sameClose) { grow(i); maybeRebalance(i, i); }
@@ -293,7 +302,7 @@
 
     const days = dates.length;
     return {
-      dates, equity, equityAT, wHist, hHist, rebalEvents, ind, i0, i1, anchorKey: p.anchorKey || "jepq",
+      dates, equity, equityAT, wHist, hHist, rebalEvents, ind, i0, i1, anchorFallbackDays, anchorKey: p.anchorKey || "jepq",
       tax: { on: taxOn, total: totTax, stGains: totST, ltGains: totLT, income: totInc,
              afterTaxFinal: equityAT[equityAT.length - 1], pctShortTerm: (totST + totLT) > 0 ? totST / (totST + totLT) : 0 },
       stats: { rebalCount, turnoverSum, costSum, avgSqqq: sqqqExpSum / days, avgTlt: tltExpSum / days,

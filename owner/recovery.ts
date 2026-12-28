@@ -4,7 +4,7 @@ import {prepare, snapshot, openOrders, validTargets, type Broker, type Planner, 
 
 
 type Action=Order & {client:string; orderId?:string; status:string; ok:boolean; filled:number};
-type Meta={session:string;revision:number;strategy:string;trigger:string;signalDate?:string};
+type Meta={session:string;revision:number;executionRevision?:number;strategy:string;trigger:string;signalDate?:string};
 type Job=Meta & {id:string;started:string;updated:string;status:string;error?:string;active:boolean;
   targets:Target[];plan:Plan;band:number;equity:number;qty:Record<string,number>;results:Action[];attempts:number};
 type Services={db:D1Database;broker:Broker;planner:Planner;notify:(job:Job)=>Promise<void>};
@@ -32,6 +32,9 @@ function assertPositions(job:Job,qty:Record<string,number>){
     if(Math.abs((expected[key]||0)-(qty[key]||0))>1e-7)throw Error("Holdings do not match the recorded fills");
 }
 export async function start(s:Services,meta:Meta,input:unknown,band:number,dry:boolean){
+  const reserved=async()=>s.db.prepare("SELECT 1 FROM paper_execution WHERE session=?").bind(meta.session).first();
+  const duplicate={status:"already-ran",managed:true,skipped:false,results:[]};
+  if(!dry&&await reserved())return duplicate;
   const started=new Date().toISOString();
   const {state,plan,targets}=await prepare(s.broker,s.planner,input,band,dry);
   const sales=[...plan.closes.map(symbol=>({symbol,side:"sell"})),...plan.orders.filter(x=>x.side==="sell")];
@@ -46,10 +49,11 @@ export async function start(s:Services,meta:Meta,input:unknown,band:number,dry:b
       .bind(meta.session,meta.revision),
     s.db.prepare("INSERT INTO recovery(session,body,active) SELECT ?,?,1 FROM paper_config WHERE id=1 AND revision=?")
       .bind(meta.session,JSON.stringify(job),meta.revision)
-  ]);
+  ]).catch(async error=>{if(await reserved())return null;throw error});
+  if(!writes)return duplicate;
   if(!writes[0].meta.changes)throw new Stop("Configuration changed before reservation");
   const current=await advance(s,meta.session);
-  return {...(current||job),managed:true,skipped:false,canceled:0,drift:plan.drift};
+  return {...(current||job),managed:true,skipped:current?.status==="skipped-band",canceled:0,drift:current?.plan.drift??plan.drift};
 }
 async function advance(s:Services,day:string){
   const {db,broker,planner}=s;
@@ -59,24 +63,24 @@ async function advance(s:Services,day:string){
   if(!row)return;
   const job:Job=JSON.parse(row.body);
   const previous=job.status;
+  const executionRevision=job.executionRevision??job.revision;
   async function checkpoint(){
-    const r=await db.prepare("UPDATE recovery SET body=? WHERE session=? AND lease=? AND expires>? AND EXISTS(SELECT 1 FROM paper_config WHERE revision=? AND id=1)")
-      .bind(JSON.stringify(job),day,key,Date.now()+5000,job.revision).run();
+    const r=await db.prepare("UPDATE recovery SET body=? WHERE session=? AND lease=? AND expires>? AND EXISTS(SELECT 1 FROM paper_config WHERE COALESCE(json_extract(body,'$.executionRevision'),revision)=? AND id=1)")
+      .bind(JSON.stringify(job),day,key,Date.now()+5000,executionRevision).run();
     if(!r.meta.changes)throw new Stop("Strategy revision changed or execution lock expired");
   }
   async function run():Promise<string>{
     validTargets(job.targets);
-    const cfg=await db.prepare("SELECT revision FROM paper_config WHERE id=1").first<{revision:number}>();
-    if(cfg?.revision!==job.revision)throw new Stop("Configuration changed during execution");
     const now=clock.parse(await broker("/v2/clock"));
     if(!Number.isFinite(Date.parse(now.timestamp))||!Number.isFinite(Date.parse(now.next_close))||Math.abs(Date.now()-Date.parse(now.timestamp))>60000)throw Error("Invalid market clock");
     const pre=!now.is_open&&dateET(now.next_open)===day&&Date.parse(now.next_open)>Date.parse(now.timestamp);
-    if(dateET(now.timestamp)!==day||(!pre&&!now.is_open))throw new Stop("Trading session ended. Check broker fills.");
-    const sales=job.results.filter(a=>a.side==="sell");
+    const ended=dateET(now.timestamp)!==day||(!pre&&!now.is_open);
     for(const a of job.results){
       if(a.status==="waiting"||a.status==="filled")continue;
       verify(a,await broker(a.orderId?"/v2/orders/"+a.orderId:"/v2/orders:by_client_order_id?client_order_id="+encodeURIComponent(a.client)));
     }
+    const cfg=await db.prepare("SELECT COALESCE(json_extract(body,'$.executionRevision'),revision) AS rev FROM paper_config WHERE id=1").first<{rev:number}>();
+    if(cfg?.rev!==executionRevision)throw new Stop("Strategy changed during execution");
     const known=new Set(job.results.filter(a=>a.orderId).map(a=>a.orderId));
     const history=z.array(z.object({id:z.string()})).parse(await broker("/v2/orders?status=all&limit=100&after="+encodeURIComponent(job.started)));
     if(history.length>=100||[...history,...await openOrders(broker)].some(o=>!known.has(o.id)))
@@ -84,37 +88,63 @@ async function advance(s:Services,day:string){
     const state=await snapshot(broker);
     assertPositions(job,state.qty);
     job.equity=state.equity;
-    const sellPhase=sales.some(a=>a.status!=="filled");
-    if(!sellPhase&&sales.length&&pre)return "pending-sales";
-    if(!sellPhase){
-      const locked=job.results.filter(a=>a.side==="buy"&&a.status!=="waiting");
-      const fresh=planner(state.equity,state.values,job.targets,{band:0});
-      if(fresh.closes.some(symbol=>!sales.some(a=>a.symbol===symbol))||fresh.orders.some(o=>o.side==="sell"&&(o.notional??0)>state.equity*.005))
-        throw new Stop("Additional selling would be required. Review current holdings.");
-      const candidates=fresh.orders.filter(o=>o.side==="buy"&&!sales.some(x=>x.symbol===o.symbol)&&!locked.some(x=>x.symbol===o.symbol));
-      job.results=[...sales,...locked,...candidates.map(o=>action(day,o))];
-      if(locked.some(a=>a.status!=="filled"))return "pending-buys";
-      if(!candidates.length){
-        const residual=planner(state.equity,state.values,job.targets,{band:Math.max(.005,job.band)});
-        if(residual.orders.length||residual.closes.length)throw new Stop("Residual drift requires review");
-        return "filled";
+    const tolerance=Math.max(.005,job.band);
+    const acceptable=(values:Record<string,number>)=>{
+      const residual=planner(state.equity,values,job.targets,{band:tolerance});
+      return !residual.orders.length&&!residual.closes.length;
+    };
+    // The session boundary stops new orders, not reconciliation of existing tickets.
+    if(ended){
+      if(job.results.every(a=>a.status==="filled")&&acceptable(state.values))return "filled";
+      throw new Stop("Session ended with unfinished orders or residual drift. Review holdings.");
+    }
+    const sent=job.results.filter(a=>a.status!=="waiting");
+    const fresh=planner(state.equity,state.values,job.targets,{band:sent.length?0:job.band});
+    if(!sent.length){
+      job.plan=fresh;
+      if(fresh.skipped||(!fresh.orders.length&&!fresh.closes.length)){
+        job.results=[];
+        return fresh.skipped?"skipped-band":"balanced";
       }
     }
+    const allowed=new Set(job.results.filter(a=>a.side==="sell"&&a.status==="waiting").map(a=>a.symbol));
+    const unsent=[...fresh.closes.map(symbol=>({symbol,side:"sell"})),...fresh.orders.filter(o=>o.side==="sell")]
+      .filter(o=>allowed.has(o.symbol));
+    const sales=[...sent.filter(a=>a.side==="sell"),...unsent.map(o=>action(day,o))];
+    const sellPhase=sales.some(a=>a.status!=="filled");
+    if(sellPhase){
+      job.results=[...sales,...job.results.filter(a=>a.side==="buy")];
+    }else{
+      if(sales.length&&pre)return "pending-sales";
+      const locked=sent.filter(a=>a.side==="buy");
+      if(locked.some(a=>a.status!=="filled"))return "pending-buys";
+      // Simulate only purchases backed by current cash. Never add a second sale.
+      const projected={...state.values};
+      let available=Math.floor(state.cash*100);
+      const buys:Action[]=[];
+      for(const o of fresh.orders){
+        if(o.side!=="buy"||sent.some(x=>x.symbol===o.symbol))continue;
+        const cents=Math.min(available,Math.round((o.notional??0)*100));
+        if(cents<100)continue;
+        available-=cents;
+        projected[o.symbol]=(projected[o.symbol]??0)+cents/100;
+        buys.push(action(day,{...o,notional:cents/100}));
+      }
+      if(!acceptable(projected))throw new Stop("Projected holdings outside tolerance. Review before additional sales.");
+      job.results=[...sales,...locked,...buys];
+      if(!buys.length)return "filled";
+    }
     const queue=job.results.filter(a=>a.status==="waiting"&&a.side===(sellPhase?"sell":"buy"));
-    let cash=Math.floor(state.cash*100);
     for(const a of queue){
       if(!pre&&Date.now()>=Date.parse(now.next_close)-5000)throw new Stop("Market closing");
-      if(a.side==="buy"){
-        const cents=Math.min(cash,Math.round((a.notional||0)*100));
-        if(cents<100)throw new Stop("Insufficient verified cash");
-        a.notional=cents/100;cash-=cents;
-      }
       // An uncertain request is looked up by client ID on the next tick, never resubmitted.
       a.status="confirming";
       await checkpoint();
       const size=a.notional?{notional:a.notional}:{qty:state.qty[a.symbol]};
       verify(a,await broker("/v2/orders","POST",{symbol:a.symbol,side:a.side,...size,type:"market",time_in_force:"day",client_order_id:a.client}));
       await checkpoint();
+      // Re-read prices before submitting another sale.
+      if(sellPhase&&queue.length>1)return run();
     }
     if(queue.length){
       for(const a of queue)if(a.status!=="filled")verify(a,await broker("/v2/orders/"+a.orderId));
@@ -132,7 +162,7 @@ async function advance(s:Services,day:string){
     job.status=stop?"review":"confirming";
     job.error=e instanceof Stop?e.message:stop?"Broker state unverified after three checks. Review orders.":"Rechecking broker state. No blind retries.";
   }
-  job.active=!["filled","review"].includes(job.status);
+  job.active=!["filled","review","skipped-band","balanced"].includes(job.status);
   job.updated=new Date().toISOString();
   const changed=job.status!==previous;
   if(changed)job.id=job.updated+"#"+job.status;

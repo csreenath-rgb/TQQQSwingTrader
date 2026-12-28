@@ -32,7 +32,7 @@ def main():
     T = yahoo("TQQQ", ohlc=True); V = yahoo("^VIX")
     SQ = yahoo("SQQQ", ohlc=True); TL = yahoo("TLT", ohlc=True); QQ = yahoo("QQQ")
     anc = {"jepq": "JEPQ", "jepi": "JEPI", "qyld": "QYLD", "schd": "SCHD", "bil": "BIL", "adx": "ADX"}
-    ANC = {k: yahoo(t)["adj"] for k, t in anc.items()}
+    ANC = {k: yahoo(t, ohlc=True) for k, t in anc.items()}
     reconcile(d, T, V, SQ, TL, QQ, ANC)
     json.dump(d, open(DATA,"w"), separators=(",",":"))
     write_tail(d)
@@ -71,12 +71,19 @@ def reconcile(d, T, V, SQ, TL, QQ, ANC):
     for x in sessions:
         if not T["low"][x]<=T["close"][x]<=T["high"][x] or not T["low"][x]<=T["open"][x]<=T["high"][x]:
             raise ValueError("Invalid TQQQ range on "+x)
-    anchors={k:replace(arr,ANC[k]) for k,arr in d["anchors"].items()}
+    anchors={k:replace(arr,ANC[k]["adj"]) for k,arr in d["anchors"].items()}
+    # Open/close ratios are independent of the dataset's adjustment scale.
+    ratios={}
+    for k in anchors:
+        old=d.get("anchorOpenRatio",{}).get(k,{})
+        ratios[k]={x:r for x,r in old.items() if x<ref}
+        for x in sessions:
+            ratios[k][x]=value(ANC[k]["open"],x)/value(ANC[k]["close"],x)
     updates["jepq"]=anchors["jepq"][:]
     for arr in [*updates.values(),*anchors.values()]:
         if not all(math.isfinite(x) and x>0 for x in arr):
             raise ValueError("Invalid price")
-    d.update(updates,anchors=anchors,dates=dates[:cut]+sessions)
+    d.update(updates,anchors=anchors,anchorOpenRatio=ratios,dates=dates[:cut]+sessions)
     d["meta"].update(end=sessions[-1],n=len(d["dates"]),fetched=dt.date.today().isoformat(),
                      quality={"from":ref,"through":sessions[-1],"synthetic":0})
 

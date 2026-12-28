@@ -17,12 +17,16 @@ async function chrome(job){
   const browser=await chromium.launch({channel:"chrome",headless:true});
   try{
     const p=await browser.newPage();
-    await p.addInitScript(()=>{window.Chart=class{destroy(){}update(){}}});
+    let account=1000;
+    await p.addInitScript(()=>{
+      const interval=window.setInterval.bind(window);
+      window.setInterval=(fn,ms,...args)=>{if(ms===60000)window.pollRecovery=fn;return interval(fn,ms,...args)};
+      window.Chart=class{destroy(){}update(){}}});
     await p.route("**/*",r=>{
       if(r.request().url()===site)return r.fulfill({path:process.env.TEST_DASHBOARD||"index.html",contentType:"text/html"});
       const url=new URL(r.request().url());
       if(url.hostname!=="mock.workers.dev"||r.request().method()!=="GET")return r.abort();
-      const data={"/account":{equity:1000,cash:1000,positions:[]},"/runs":{runs:[job],recovery:job}};
+      const data={"/account":{equity:account,cash:account,positions:[]},"/runs":{runs:[job],recovery:job}};
       return r.fulfill({headers:{"access-control-allow-origin":"*"},json:data[url.pathname]||{}});
     });
     await p.goto(site);
@@ -31,6 +35,17 @@ async function chrome(job){
     await p.click("#btnPaperConnect");
     await p.waitForFunction(()=>document.querySelector("#recoveryTracker").textContent.includes("Waiting for sales"),null,{timeout:5000});
     assert.match(await p.textContent("#recoveryTracker"),/SELL SQQQ.*BUY TQQQ.*waiting/);
+    await p.waitForFunction(()=>document.querySelector("#paperAccount").innerText.includes("Account snapshot"));
+    await p.click('[data-chart="alloc"]');
+    assert.match(await p.textContent("#chartNote"),/whipsaw.*VIX/);
+    assert.equal(await p.inputValue('[data-lk="1"][data-f="f"]'),"21.43");
+    await p.waitForFunction(()=>document.querySelector("#paperStatus").innerText.includes("Connected"));
+    account=1234;
+    job.results[0].filled=1;
+    await p.evaluate(()=>window.pollRecovery());
+    await p.waitForFunction(()=>document.querySelector("#paperAccount").textContent.includes("1,234"),null,{timeout:5000});
+    await p.reload();
+    assert.equal(await p.inputValue('[data-lk="1"][data-f="f"]'),"21.43");
   }finally{await browser.close()}
 }
 
@@ -72,7 +87,7 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
       assert.equal(f.orders.length,0);
       const job=await f.begin();
       assert.equal(job.status,"pending-sales");
-      await assert.rejects(f.begin());
+      assert.equal((await f.begin()).status,"already-ran");
       assert.equal(f.orders.length,1);
       assert.equal(f.orders[0].qty,10);
       await chrome(job);
@@ -96,6 +111,79 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
       await assert.rejects(start(f.services,{...meta,revision:0},target,.1,false));
       assert.equal((await tracking(db)).latest,null);
       assert.equal(f.orders.length,0);
+    });
+    const pair=[{symbol:"TQQQ",weight:.5},{symbol:"SQQQ",weight:.5}];
+    function changePrices(f,change){
+      const broker=f.services.broker;
+      let count=0;
+      f.services.broker=async(...args)=>{
+        const value=await broker(...args);
+        if(args[0]==="/v2/account")count++;
+        change(args[0],value,count);
+        return value;
+      };
+    }
+    await t.test("85/15 anchor drift permits a cash-limited purchase only inside the projected band",async()=>{
+      for(const change of [7,100]){
+        const f=await fixture();
+        f.qty={SQQQ:8.5,JEPQ:1.5};
+        changePrices(f,(path,v)=>{
+          if(f.cash!==850)return;
+          if(path==="/v2/account")v.equity+=change;
+          if(path==="/v2/positions")v.find(x=>x.symbol==="JEPQ").market_value+=change;
+        });
+        await start(f.services,meta,[{symbol:"TQQQ",weight:.85},{symbol:"JEPQ",weight:.15}],.1,false);
+        Object.assign(f.orders[0],{status:"filled",filled_qty:8.5});
+        f.qty={JEPQ:1.5};f.cash=850;
+        await f.tick();
+        if(change===7)assert.equal(f.orders[1].notional,850);
+        else {assert.equal(f.orders.length,1);assert.equal((await tracking(db)).latest.status,"review")}
+      }
+    });
+    await t.test("refresh sale notional and skip when prices move back inside band",async()=>{
+      for(const skip of [false,true]){
+        const f=await fixture();
+        if(skip)f.qty={SQQQ:10,TQQQ:7};
+        changePrices(f,(path,v,n)=>{
+          if(n<2)return;
+          if(path==="/v2/account")v.equity=skip?1400:900;
+          if(path==="/v2/positions")v[0].market_value=skip?700:900;
+        });
+        const result=await start(f.services,meta,skip?[{symbol:"SQQQ",weight:.5},{symbol:"TQQQ",weight:.5}]:pair,.1,false);
+        if(!skip)assert.equal(f.orders[0].notional,450);
+        else {assert.equal(result.status,"skipped-band");assert.equal(f.orders.length,0)}
+      }
+    });
+    await t.test("late purchase confirmation is read-only after close",async()=>{
+      const f=await fixture();await f.begin();f.sell();await f.tick();
+      Object.assign(f.orders[1],{status:"filled",filled_qty:10.5});
+      f.qty.TQQQ=10.5;f.cash=0;f.closed=true;
+      await f.tick();
+      const job=(await tracking(db)).latest;
+      assert.equal(job.status,"filled");assert.equal(job.results[1].status,"filled");
+      assert.equal(f.orders.length,2);
+    });
+    await t.test("two near-close ticks and alert-only changes preserve the same sale",async()=>{
+      const f=await fixture();
+      const strategy=JSON.parse(readFileSync("data/versions.json","utf8")).versions[0];
+      strategy.params.executeTiming="sameClose";
+      await db.prepare("UPDATE paper_config SET body=?").bind(JSON.stringify({activeStrategy:strategy})).run();
+      await f.begin();
+      const config={exports:{}};
+      Function("module",bundle("owner/config.ts","cjs"))(config);
+      const env={OWNER:db,CONFIG:await mf.getKVNamespace("CONFIG")};
+      const worker={exports:{}};
+      Function("module","fetch",bundle("paper-worker/worker.js","cjs"))(worker,()=>{throw Error("unexpected network request")});
+      for(let i=0;i<2;i++){
+        const r=await worker.exports.closeRebalance(env);
+        assert.equal(r.status,"already-ran");
+      }
+      const updated=await config.exports.updateConfig(env,{revision:1,alertStrategies:[strategy]});
+      assert.equal(updated.executionRevision,1);assert.equal(updated.revision,2);
+      f.sell();await f.tick();assert.equal(f.orders.length,2);
+      const changed=await config.exports.updateConfig(env,{revision:2,activeStrategy:{...strategy,params:{...strategy.params,enginePct:40}}});
+      assert.equal(changed.executionRevision,3);
+      await f.tick();assert.equal((await tracking(db)).latest.status,"review");
     });
     for(const issue of ["foreign","closed","revision","rejected","unexplained holdings"]){
       await t.test(issue+" blocks purchases",async()=>{

@@ -160,9 +160,10 @@
     }
     return row;
   }
+  const lookupPercent=f=>String(Number((f*100).toPrecision(15)));
   function renderLookup() {
     let rows = params.lookup.map((r, i) =>
-      `<tr><td><input data-lk="${i}" data-f="h" value="${r.h}"></td><td><input data-lk="${i}" data-f="f" value="${(r.f * 100).toFixed(1)}">%</td></tr>`).join("");
+      `<tr><td><input data-lk="${i}" data-f="h" value="${r.h}"></td><td><input data-lk="${i}" data-f="f" value="${lookupPercent(r.f)}">%</td></tr>`).join("");
     return `<table class="lookup-table"><thead><tr><th>Hedge score</th><th>SQQQ % of engine</th></tr></thead><tbody>${rows}</tbody></table>`;
   }
   function sliderOut(key, val, suffix) {
@@ -177,7 +178,7 @@
     }));
     document.querySelectorAll("[data-lk]").forEach(inp => {
       const i = +inp.dataset.lk, f = inp.dataset.f;
-      inp.value = f === "h" ? params.lookup[i].h : (params.lookup[i].f * 100).toFixed(1);
+      inp.value = f === "h" ? params.lookup[i].h : lookupPercent(params.lookup[i].f);
     });
   }
   function readParams() {
@@ -193,7 +194,9 @@
     const lk = [];
     document.querySelectorAll("[data-lk]").forEach(inp => {
       const i = +inp.dataset.lk, f = inp.dataset.f; lk[i] = lk[i] || {};
-      lk[i][f] = f === "h" ? +inp.value : (+inp.value) / 100;
+      const original=params.lookup[i]?.f;
+      lk[i][f] = f==="h" ? +inp.value :
+        original!=null && inp.value===lookupPercent(original) ? original : Number(inp.value)/100;
     });
     if (lk.length) p.lookup = lk.filter(Boolean);
     return p;
@@ -373,6 +376,7 @@
         return {v,run};
       });
       $("windowNote").textContent="Chart "+cur.bt.dates[0]+" – "+cur.bt.dates.at(-1)+" · Latest target "+D.dates.at(-1)+" · "+TIMING_LABELS[p.executeTiming]+
+        (cur.bt.anchorFallbackDays?" · Anchor uses close-to-close returns for "+cur.bt.anchorFallbackDays+" sessions without opening prices":"")+
         (cur.taxable?" · Strategy taxes realized gains and income. Benchmarks assume liquidation.":"");
       $("btnPdf").disabled=$("btnExportMd").disabled=false; $("btnPaperExec").disabled=false;
       lastRun = { p:{...p,startDate:cur.bt.dates[0],endDate:cur.bt.dates.at(-1)}, cur, versionRuns };
@@ -473,7 +477,7 @@
       }
     });
     const taxTag = cur.taxable ? "After-tax. " : "";
-    $("chartNote").innerHTML = isAlloc ? "Stacked sleeve weights over time. Flat TLT spans are the whipsaw filter parking the engine."
+    $("chartNote").innerHTML = isAlloc ? "Stacked sleeve weights over time. TLT can reflect whipsaw protection or the VIX safety switch."
       : isDD ? taxTag + "Peak-to-trough decline vs benchmarks."
       : taxTag + "Growth of " + money(lastRun.p.initialCapital) + ". Dashed line marks where the anchor's real data begins.";
   }
@@ -859,14 +863,16 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     return j;
   }
   function setPaperStatus(msg, warn) { const e = $("paperStatus"); if (e) { e.innerHTML = msg; e.style.color = warn ? "var(--red)" : "var(--muted)"; } }
-  async function paperConnect() {
+  let accountGeneration=0, recoverySignature=null;
+  async function paperConnect(background=false) {
+    const generation=++accountGeneration;
     setPaperStatus("Connecting&hellip;");
     try {
       snapshot=null;
       if(lastRun)renderSignal(lastRun.p);
       const d = await paperFetch("/account");
-      snapshot={...d,time:new Date().toLocaleTimeString()};
-      if(lastRun)renderSignal(lastRun.p);
+      if(generation!==accountGeneration)return false;
+      const stamp=new Date().toLocaleString();
       let div = null;   // dividends paid (Yahoo) vs credited (Alpaca), since the account started
       try {
         const h = d.history || {}, k = (h.equity || []).findIndex(v => v > 0);
@@ -881,9 +887,19 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
         const h = d.history || {}, k = (h.equity || []).findIndex(v => v > 0);
         if (k >= 0) fills = await paperFetch("/fills?since=" + new Date((h.timestamp[k] - 7 * 86400) * 1000).toLocaleDateString("en-CA", { timeZone: "America/New_York" }));
       } catch (e) { fills = { error: e.message }; }
-      renderPaperAccount(d, div, fills); setPaperStatus("Connected to your Alpaca paper account."); paperRuns();
+      if(generation!==accountGeneration)return false;
+      snapshot={...d,time:stamp};
+      renderPaperAccount(d,div,fills);
+      if(lastRun)renderSignal(lastRun.p);
+      setPaperStatus("Connected to your Alpaca paper account.");
+      if(!background)await paperRuns(true);
+      return true;
     }
-    catch (e) { setPaperStatus("Couldn't reach the worker: " + e.message + ". (Live trading works on the hosted site; this in-app preview can't reach external services.)", true); }
+    catch (e) {
+      if(generation!==accountGeneration)return false;
+      setPaperStatus("Account refresh failed. Previous values may be stale.",true);
+      return false;
+    }
   }
   async function paperExecute() {
     if(!lastRun||!await checkAlignment()||!workerActive||discrepancy())return setPaperStatus(discrepancy()||"Verify the Worker strategy first.",true);
@@ -945,7 +961,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     const host = $("paperAccount"); if (!host) return;
     const pl = d.last_equity ? d.equity - d.last_equity : 0, plpc = d.last_equity ? pl / d.last_equity : 0;
     const rows = (d.positions || []).map(p => "<tr><td style='text-align:left'>" + p.symbol + "</td><td>" + p.qty.toFixed(2) + "</td><td>" + money(p.market_value) + "</td><td style='color:" + (p.unrealized_pl >= 0 ? "var(--green)" : "var(--red)") + "'>" + money(p.unrealized_pl) + " (" + pct(p.unrealized_plpc) + ")</td></tr>").join("");
-    host.innerHTML = "<div class='kpis' style='grid-template-columns:repeat(3,1fr)'>" +
+    host.innerHTML = "<div class='legend-note'>Account snapshot · "+snapshot.time+"</div><div class='kpis' style='grid-template-columns:repeat(3,1fr)'>" +
       "<div class='kpi'><div class='v'>" + money(d.equity) + "</div><div class='k'>Paper equity</div></div>" +
       "<div class='kpi'><div class='v' style='color:" + (pl >= 0 ? "var(--green)" : "var(--red)") + "'>" + money(pl) + "</div><div class='k'>Today's P&amp;L (" + pct(plpc) + ")</div></div>" +
       "<div class='kpi'><div class='v'>" + money(d.cash) + "</div><div class='k'>Cash</div></div></div>" +
@@ -1008,7 +1024,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
             datasets.splice(1, 0, { label: "Simulated "+(sameDay?"(close approximation) ":"")+a.name, data: sim, borderColor: "#6366f1", borderDash: [5, 4], borderWidth: 1.6, pointRadius: 0, tension: 0, fill: false, spanGaps: true });
             const lastS = sim[final];
             if (lastS) lines.push(sStart + " through "+end+" (" + a.name + " active): actual " + pct(lastA / eq[j0] - 1) + " vs simulated " + pct(lastS / eq[j0] - 1) +
-              " (pretax, no costs, " + (sameDay ? "final close approximation" : "next-open fills") + ")" + (j0 > i0 ? ". Before " + sStart + " the account was trading a different strategy." : "."));
+              " (pretax, no costs, " + (sameDay ? "final close approximation" : "next-open fills"+(bt.anchorFallbackDays?", anchor close-to-close on "+bt.anchorFallbackDays+" sessions":"")) + ")" + (j0 > i0 ? ". Before " + sStart + " the account was trading a different strategy." : "."));
           }
         }
       }
@@ -1080,11 +1096,16 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   window.setInterval(()=>{
     if(!document.hidden&&paperCfg.url&&(paperCfg.token||ownerSession()))paperRuns();
   },60000);
-  async function paperRuns() {
+  async function paperRuns(initial=false) {
     const host = $("paperRuns"); if (!host) return;
     try {
       const log=await paperFetch("/runs");
       renderRecovery(log.recovery);
+      const job=log.recovery;
+      const signature=JSON.stringify(job?[job.session,job.status,job.results.map(a=>[a.orderId,a.status,a.filled])]:[]);
+      if(recoverySignature!==signature){
+        if(!job||(initial&&recoverySignature===null&&!job.active)||await paperConnect(true))recoverySignature=signature;
+      }
       const runs = (log.runs || []).slice(0, 8);
       if (!runs.length) { host.innerHTML = "<div class='legend-note'>Automated rebalancing (Cloudflare scheduler): no runs logged yet. Active strategy timing: " + activeTiming() + ".</div>"; return; }
       const rows = runs.map(r => "<tr><td style='text-align:left'>" + r.session + "</td><td style='text-align:left;font-weight:600;color:" + (r.status === "error" ? "var(--red)" : r.status === "traded" ? "var(--green)" : "var(--muted)") + "'>" + (RUN_LABEL[r.status] || r.status) + "</td><td style='text-align:left'>" + (r.strategy || "") + "</td><td style='text-align:left'>" + fmtTargets(r.targets) + "</td><td style='text-align:left'>" +

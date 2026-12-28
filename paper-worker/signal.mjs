@@ -67,10 +67,22 @@ export function seriesFromDataset(d, today) {
 
 // Target weights for the latest completed session — identical call to the backtest's targetWeights.
 export function computeTarget(series, p) {
+  const n=series.dates.length;
+  const windows=[p.smaWindow,p.volWindow,p.rsiWindow,p.adxWindow??14,p.erWindow??10];
+  if(windows.some(w=>!Number.isInteger(w)||w<1)||n<E.warmup(p))
+    throw Error("Insufficient indicator history or invalid window");
+  for(const key of ["tqqq","tqqq_high","tqqq_low","tqqq_close","vix"]){
+    const values=series[key];
+    if(values?.length!==n||values.some(x=>!Number.isFinite(x)||x<=0))throw Error("Invalid signal data for "+key);
+  }
   const ind = E.computeIndicators(series.tqqq, p.smaWindow, p.rsiWindow, p.volWindow);
   ind.adx = E.computeADX(series.tqqq_high, series.tqqq_low, series.tqqq_close, p.adxWindow || 14);
   ind.er = E.computeER(series.tqqq, p.erWindow || 10);
-  return E.targetWeights(series.dates.length - 1, ind, series, p);
+  const required=[ind.sma,ind.vol,ind.rsi];
+  if(p.whipsaw&&p.whipsawDetector!=="er")required.push(ind.adx);
+  if(p.whipsaw&&p.whipsawDetector!=="adx")required.push(ind.er);
+  if(required.some(values=>!Number.isFinite(values[n-1])))throw Error("Signal indicators unavailable");
+  return E.targetWeights(n-1,ind,series,p);
 }
 
 export function toTargets(tw, anchorKey) {

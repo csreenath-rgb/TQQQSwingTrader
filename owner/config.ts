@@ -15,7 +15,7 @@ const strategy=z.object({
     lookup:z.array(z.object({h:z.number().min(0).max(1),f:z.number().min(0).max(1)})).min(1).max(50)
   })
 });
-const base=z.object({activeStrategy:strategy.optional(),alertStrategies:z.array(strategy).optional(),
+const base=z.object({executionRevision:z.number().int().nonnegative().optional(),activeStrategy:strategy.optional(),alertStrategies:z.array(strategy).optional(),
   activeHistory:z.array(z.unknown()).optional(),activeSince:z.string().optional(),updated:z.string().optional()}).passthrough();
 const change=z.object({revision:z.number().int().nonnegative(),activeStrategy:strategy.optional(),
   alertStrategies:z.array(strategy).optional()}).strict();
@@ -37,8 +37,10 @@ export async function updateConfig(env:Env,input:unknown){
   const patch=change.parse(input);
   const {revision,...cfg}=await readConfig(env);
   if(patch.revision!==revision) return null;
+  cfg.executionRevision??=revision;
   if(patch.alertStrategies) cfg.alertStrategies=patch.alertStrategies;
   if(patch.activeStrategy && JSON.stringify(patch.activeStrategy)!==JSON.stringify(cfg.activeStrategy)){
+    cfg.executionRevision=revision+1;
     cfg.activeStrategy=patch.activeStrategy;
     cfg.activeSince=new Date().toISOString();
     const history=Array.isArray(cfg.activeHistory)?cfg.activeHistory:[];

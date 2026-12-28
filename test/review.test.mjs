@@ -33,6 +33,40 @@ test("Invalid snapshots, outstanding orders and submission status",async()=>{
   assert.equal(outcome([{ok:true,status:"accepted"}],1),"submitted");
 });
 
+test("Worker rejects a short or invalid signal window and the engine counts daily protection",async()=>{
+  const {computeTarget}=await import("../paper-worker/signal.mjs");
+  const d=load("data/strategy_data.json"),p={...v.params,smaWindow:250};
+  const slice=n=>Object.fromEntries(["dates","tqqq","tqqq_high","tqqq_low","tqqq_close","vix"].map(k=>[k,d[k].slice(-n)]));
+  assert.throws(()=>computeTarget(slice(151),p),/history/);
+  assert(Number.isFinite(computeTarget(slice(320),p).sma));
+  const invalid=slice(320);invalid.vix[319]=NaN;
+  assert.throws(()=>computeTarget(invalid,p),/Invalid signal/);
+  for(const detector of [true,false]){
+    const q={...v.params,rebalance:"signal",rebalanceBand:100,whipsaw:detector,whipsawDetector:"either",adxThresh:50,erThresh:1,vixThresh:1,safetySwitch:true};
+    const bt=E.runBacktest(d,q);
+    const signals=bt.dates.map(day=>E.targetWeights(d.dates.indexOf(day),bt.ind,d,q));
+    for(const [stat,flag] of [["vetoDays","vetoed"],["safetyDays","safety"],["whipDays","whip"]])
+      assert.equal(bt.stats[stat],signals.filter(s=>s[flag]).length);
+    if(!detector)assert(signals.some(s=>s.safety&&s.tlt>0));
+  }
+});
+
+test("Overnight anchor gap belongs to the pre-trade position, without double counting",()=>{
+  const d=load("data/strategy_data.json");
+  for(const a of [...Object.values(d),...Object.values(d.anchors)])if(Array.isArray(a)&&a!==d.dates)a.fill(10);
+  const p={...v.params,anchorKey:"jepq",enginePct:50,initialCapital:100,executeTiming:"nextOpen",rebalance:"daily",
+    startDate:d.dates.at(-2),endDate:d.dates.at(-1),anchorYield:0,tradingCostBps:0,extraMgmtFeePct:0};
+  delete d.anchorOpenRatio;
+  const legacy=E.runBacktest(d,p);
+  assert.equal(legacy.anchorFallbackDays,1);
+  assert.equal(legacy.equity.at(-1),100);
+  d.anchorOpenRatio={jepq:{[p.endDate]:2}};
+  const gap=E.runBacktest(d,p);
+  assert.equal(gap.anchorFallbackDays,0);
+  assert(Math.abs(gap.equity.at(-1)-112.5)<1e-8);
+  assert.equal(E.runBacktest(d,{...p,executeTiming:"sameClose"}).equity.at(-1),100);
+});
+
 test("Exact drift boundary, routed income conservation and benchmark",()=>{
   assert(planRebalance(1000,{TQQQ:950,SQQQ:50},target,{band:.1}).skipped);
   const a={tqqq:1},b={tqqq:.95,sqqq:.05};

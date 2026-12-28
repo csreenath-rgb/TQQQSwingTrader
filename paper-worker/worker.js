@@ -38,9 +38,9 @@ function services(env) {
     await kickEmailNotifier(env);
   }};
 }
-async function executeRebalance(env, targets, band, dry, day, revision, entry={}) {
+async function executeRebalance(env, targets, band, dry, day, revision, entry={}, executionRevision=revision) {
   if(!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(day)) throw Error("Invalid session");
-  return start(services(env),{session:day,revision,strategy:entry.strategy,trigger:entry.trigger,
+  return start(services(env),{session:day,revision,executionRevision,strategy:entry.strategy,trigger:entry.trigger,
     signalDate:entry.signalDate},targets,band,dry);
 }
 async function verifyRecent(env, list) {
@@ -70,18 +70,22 @@ async function yahooJSON(ticker) {
   }
   throw new Error("Yahoo unavailable for " + ticker + " (" + last + ")");
 }
-async function loadSeries(env, cutoff, expectedLast) {
+async function loadSeries(env, cutoff, expectedLast, strategies) {
+  function ready(series,source){
+    for(const p of strategies)computeTarget(series,p);
+    return {...series,source};
+  }
   const notes = [];
   try {
     const s = buildSeries(parseYahoo(await yahooJSON("TQQQ")), parseYahoo(await yahooJSON("^VIX")), cutoff);
-    if (s.dates.length > 150 && s.dates[s.dates.length - 1] === expectedLast && !s.lastVixFilled) return { ...s, source: "yahoo" };
+    if (s.dates.length > 150 && s.dates[s.dates.length - 1] === expectedLast && !s.lastVixFilled) return ready(s,"yahoo");
     notes.push("yahoo ends " + s.dates[s.dates.length - 1]);
   } catch (e) { notes.push(String(e.message || e)); }
   if (env.DATA_URL) {
     try {
       const d = await (await fetch(env.DATA_URL, { headers: { "User-Agent": UA } })).json();
       const s = seriesFromDataset(d, cutoff);
-      if (s.dates.length > 150 && s.dates[s.dates.length - 1] === expectedLast) return { ...s, source: "dataset" };
+      if (s.dates.length > 150 && s.dates[s.dates.length - 1] === expectedLast) return ready(s,"dataset");
       notes.push("dataset ends " + s.dates[s.dates.length - 1]);
     } catch (e) { notes.push("dataset: " + (e.message || e)); }
   }
@@ -136,8 +140,6 @@ export async function autoRebalance(env, opts = {}) {
   try {
     if (!opts.dry && await env.OWNER.prepare("SELECT 1 FROM recovery WHERE session=?").bind(today).first())
       return {...entry,status:"already-ran"};
-    if (!opts.dry && await env.OWNER.prepare("SELECT 1 FROM recovery WHERE session=?").bind(today).first())
-      return {...entry,status:"already-ran"};
     if (!opts.dry && !opts.force && runs.some(r => r.session === today && !r.dry && r.status !== "error")) return { ...entry, status: "already-ran" };
     const { days } = await tradingDays(env, now);
     if (!days.includes(today)) return { ...entry, status: "not-a-trading-day" };   // weekends/holidays: nothing logged
@@ -147,14 +149,14 @@ export async function autoRebalance(env, opts = {}) {
     if (isSameDay(act.params)) return { ...entry, status: "same-day-strategy" };   // traded by closeRebalance instead
     const p = { ...ENGINE_DEFAULTS, ...act.params };
     entry.strategy = act.name || "Active";
-    const s = await loadSeries(env, today, prev);
+    const s = await loadSeries(env, today, prev,[p]);
     entry.signalDate = s.dates[s.dates.length - 1]; entry.source = s.source;
     const tw = computeTarget(s, p);
     entry.h = Math.round(tw.h * 1000) / 1000; entry.flags = { safety: !!tw.safety, whipsaw: !!tw.whip, vetoed: !!tw.vetoed };
     entry.targets = toTargets(tw, p.anchorKey);
     if (!cadenceDue(p.rebalance, today, entry.signalDate)) entry.status = "skipped-cadence";
     else {
-      const r = await executeRebalance(env, entry.targets, bandFor(p), entry.dry, today, cfg.revision, entry);
+      const r = await executeRebalance(env, entry.targets, bandFor(p), entry.dry, today, cfg.revision, entry,cfg.executionRevision);
       if(r.managed)return {...entry,...r};
       Object.assign(entry, { equity: r.equity, drift: r.drift, band: r.band, plan: r.plan, results: r.results, canceled: r.canceled });
       entry.status = r.status;
@@ -200,6 +202,9 @@ export async function closeRebalance(env, opts = {}) {
   const runs = await readRuns(env);
   let lastChance = true;
   try {
+    if (!opts.dry && await env.OWNER.prepare("SELECT 1 FROM recovery WHERE session=?").bind(today).first())
+      return {...entry,status:"already-ran"};
+
     if (!opts.dry && !opts.force && runs.some(r => r.session === today && !r.dry && r.status !== "error")) return { ...entry, status: "already-ran" };
     const clock = await alpaca(env, "/v2/clock");
     const w = closeWindow(clock, now.getTime());
@@ -222,7 +227,7 @@ export async function closeRebalance(env, opts = {}) {
     entry.targets = toTargets(tw, p.anchorKey);
     if (!cadenceDue(p.rebalance, today, prev)) entry.status = "skipped-cadence";
     else {
-      const r = await executeRebalance(env, entry.targets, bandFor(p), entry.dry, today, cfg.revision, entry);
+      const r = await executeRebalance(env, entry.targets, bandFor(p), entry.dry, today, cfg.revision, entry,cfg.executionRevision);
       if(r.managed)return {...entry,...r};
       Object.assign(entry, { equity: r.equity, drift: r.drift, band: r.band, plan: r.plan, results: r.results, canceled: r.canceled });
       entry.status = r.status;
@@ -287,7 +292,7 @@ export async function signalAlerts(env, opts = {}) {
     if (!days.includes(today)) return { ...result, status: "not-a-trading-day" };
     const { list, activeName } = await alertStrategies(env);
     if (!list.length) return { ...result, status: "no-strategies" };
-    const s = await loadSeries(env, today + "~", today);   // must include TODAY's completed close
+    const s = await loadSeries(env, today + "~", today,list.map(x=>({...ENGINE_DEFAULTS,...x.params})));   // must include TODAY's completed close
     result.asof = today; result.source = s.source;
     const sig = hash(JSON.stringify(list.map(x => [x.name, x.params])));
     if (st.sig && st.sig !== sig) {
@@ -447,11 +452,11 @@ export default {
         if(!days.includes(today)||!clock.is_open||!previous||body.asOf!==previous)
           return json({error:"Manual execution requires an open session and the latest completed session in the dashboard."},409,o);
         const p=act.params;
-        const series=await loadSeries(env,today,previous);
+        const series=await loadSeries(env,today,previous,[p]);
         const expected=validTargets(toTargets(computeTarget(series,p),p.anchorKey));
         if(requested.length!==expected.length||expected.some(x=>!requested.some(t=>t.symbol===x.symbol&&Math.abs(x.weight-t.weight)<1e-7)))
           return json({error:"Local target differs from the Worker. Refresh before submitting."},409,o);
-        const r=await executeRebalance(env,expected,bandFor(p),false,today,cfg.revision,{strategy:act.name,trigger:"manual",signalDate:previous});
+        const r=await executeRebalance(env,expected,bandFor(p),false,today,cfg.revision,{strategy:act.name,trigger:"manual",signalDate:previous},cfg.executionRevision);
         if(!r.managed && !r.skipped && r.status!=="balanced"){
           const runs=await readRuns(env);
           runs.unshift({...r,session:today,id:now.toISOString(),trigger:"manual",strategy:act.name,targets:expected,signalDate:previous});

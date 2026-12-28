@@ -162,13 +162,22 @@ Use a dedicated paper account. The planner may sell any supported fund outside t
 
 The Worker stores the session reservation and original plan in one D1 transaction. Every order has a deterministic client order ID. Recovery uses a database lease and records intent before submission. If the response is lost, the Worker looks up the order by ID. An unresolved submission never gets blindly repeated.
 
-After all sales fill, recovery checks account quantities against recorded fills and recalculates outstanding purchases at current values, capped at available cash. Partial purchases are monitored. The Worker keeps the original target and checks residual drift before reporting completion. A different configuration revision, unrelated order, rejection, session expiry or three unsuccessful broker checks stops recovery for review. Check the broker before making corrections. Older log entries without a saved plan cannot initiate purchases.
+After all sales fill, recovery checks account quantities against recorded fills and recalculates outstanding purchases at current values, capped at available cash. Partial purchases are monitored. The Worker keeps the original target and checks residual drift before reporting completion. A change to the active strategy, an unrelated order, a rejection or three unsuccessful broker checks stops recovery for review. Alert-only saves retain the execution revision. Once the market closes, the Worker may reconcile recorded fills but cannot submit new orders for that session. Check the broker before making corrections. Older log entries without a saved plan cannot initiate purchases.
 
 Existing weekday triggers check active plans at 13:00 and 13:15 UTC, every five minutes from 16:00 through 20:55 UTC, and at 21:15 and 21:45 UTC. Opening fills can wait until 16:00 UTC. Recovery runs independently of browser sessions. The dashboard refreshes the tracker every minute when visible and connected. Dashboard reads and previews cannot resume a plan. Status changes enter the email and Telegram queue with separate delivery receipts.
 
 Run `node --test test/recovery.test.mjs` for the isolated broker, concurrency and browser scenarios.
 
 Apply `owner/schema.sql` before deploying the Worker. The first configuration read can seed D1 from the previous Worker key. D1 then owns the active strategy and alert list. After a revision conflict, reload and review before saving. Manual execution requires an open market, the latest completed session and the verified Worker target. A manual batch consumes the same session reservation as the schedule.
+
+### Follow-up to the recovery review of 7bd8fa2
+
+1. **Execution (1–4).** Reprice unsent sales from reconciled positions. Recheck the band before the first submission. Verify the projected residual after cash-limited purchases. New sales outside the reserved plan require review. Both regular schedules defer to existing session records. Read-only checks after close distinguish verified completion from unfinished plans.
+2. **Signal validity and configuration (5–6).** Reject incomplete indicator histories and nonfinite inputs. Completed-close calculations try the dataset fallback when the first source fails. Intraday execution requires a valid current quote. Settings saves use optimistic revisions, while pending orders track the active strategy revision separately.
+3. **Dashboard (7–9).** Changes in fill quantities or execution status refresh the timestamped account panel, drift and overlay. The lookup preserves untouched fractions. Both whipsaw protection and the volatility safety switch can assign TLT.
+4. **Model (10 and opening prices).** Protection counters count each session's closing signal even when there is no trade. Next-open simulations apply the anchor's overnight return before rebalancing and its intraday return afterward. The dataset includes Yahoo Finance open-to-close price ratios for 18,407 non-proxy observations through 24 December 2026. Refresh updates these alongside prices. The chart discloses sessions without opening data that use close-to-close returns.
+
+The regression fixtures in `test/recovery.test.mjs`, `test/review.test.mjs` and `test/test_refresh.py` exercise these cases with isolated services. No rescheduling or live test order is required.
 
 ### Phase 2. Signals and charts (3, 5–9)
 
