@@ -22,12 +22,13 @@
     lookup: [{ h: 0, f: 0 }, { h: 0.3, f: 0.2143 }, { h: 0.4, f: 0.4 }, { h: 0.7, f: 0.7143 }, { h: 1, f: 1 }],
     vetoRsiOversold: true, safetySwitch: true, jepqRouteIncome: true,
     whipsaw: false, whipsawDetector: "both", adxWindow: 14, adxThresh: 20, erWindow: 10, erThresh: 0.30,
-    rebalance: "weekly", executeTiming: "nextOpen", rebalanceBand: 5, signalLagDays: 1,
+    rebalance: "weekly", executeTiming: "nextOpen", closeFill: "realistic", rebalanceBand: 5, signalLagDays: 1,
+    trendBuffer: 0, bearShortOnly: false,
     accountType: "taxable", stRate: 35, ltRate: 15, incomeRate: 35,
     tradingCostBps: 5, extraMgmtFeePct: 0, riskFreePct: 4.3
   };
   const RANGES = {
-    enginePct: [0, 100], anchorYield: [0, 20], smaWindow: [5, 250], volWindow: [5, 120], volThresh: [10, 150],
+    enginePct: [0, 100], anchorYield: [0, 20], smaWindow: [5, 250], trendBuffer: [0, 8], volWindow: [5, 120], volThresh: [10, 150],
     rsiWindow: [2, 50], rsiOverheat: [50, 95], rsiOversold: [5, 50],
     wTrend: [0, 1], wVol: [0, 1], wRsiHot: [0, 1], wRsiCold: [-1, 0], vixThresh: [10, 90],
     adxWindow: [5, 50], adxThresh: [5, 50], erWindow: [3, 40], erThresh: [0, 1],
@@ -60,7 +61,8 @@
     qyld: "QYLD — Nasdaq covered call", schd: "SCHD — dividend growth", bil: "BIL — 1-3mo T-bills (cash)", adx: "ADX — Adams Diversified Equity" };
   const DET_LABELS = { both: "ADX & ER (both, selective)", either: "ADX or ER (either)", adx: "ADX only", er: "Efficiency Ratio only" };
   const REBAL_LABELS = { weekly: "Weekly (Fri→Mon)", monthly: "Monthly", daily: "Daily", signal: "Signal-driven (daily eval, trade on drift)" };
-  const TIMING_LABELS = { nextOpen: "Next session open estimate", sameClose: "Final close approximation (live uses earlier quotes)" };
+  const TIMING_LABELS = { nextOpen: "Next session open estimate", sameClose: "Same day, about 15 minutes before the close" };
+  const FILL_LABELS = { realistic: "Realistic (last minutes simulated)", exact: "Exact close (overstates returns)" };
   const ACCT_LABELS = { taxable: "Taxable (brokerage)", taxAdvantaged: "Tax-advantaged (IRA/401k)" };
 
   const GROUPS = [
@@ -76,6 +78,7 @@
     { title: "Rebalancing", items: [
       { key: "rebalance", label: "Cadence", type: "select", options: ["weekly", "monthly", "daily", "signal"], optionLabels: REBAL_LABELS },
       { key: "executeTiming", label: "Execution timing", type: "select", options: ["nextOpen", "sameClose"], optionLabels: TIMING_LABELS },
+      { key: "closeFill", label: "Near-close fills in backtest", hint: "same-day timing only", type: "select", options: ["realistic", "exact"], optionLabels: FILL_LABELS },
       { key: "rebalanceBand", label: "Rebalance band", hint: "signal mode: sum of absolute weight differences, percentage points", type: "number", step: 1, suffix: "%" } ] },
     { title: "Whipsaw filter (parks engine in TLT)", items: [
       { key: "whipsaw", label: "Enable whipsaw filter", type: "switch" },
@@ -86,6 +89,7 @@
       { key: "erThresh", label: "ER choppy threshold", hint: "below = whipsaw", type: "number", step: 0.05 } ] },
     { title: "Trend & volatility signals", items: [
       { key: "smaWindow", label: "Trend SMA window", hint: "TQQQ below it &rarr; +score", type: "number", step: 1, suffix: "d" },
+      { key: "trendBuffer", label: "Trend buffer", hint: "trend flips only this far past the average; 0 = off", type: "number", step: 1, suffix: "%" },
       { key: "volWindow", label: "Volatility lookback", type: "number", step: 1, suffix: "d" },
       { key: "volThresh", label: "High-volatility threshold", hint: "annualized", type: "number", step: 1, suffix: "%" } ] },
     { title: "RSI signals", items: [
@@ -103,6 +107,7 @@
     { title: "Rules", items: [
       { key: "vetoRsiOversold", label: "Oversold veto (stay long)", type: "switch" },
       { key: "safetySwitch", label: "VIX safety switch (SQQQ&rarr;TLT)", type: "switch" },
+      { key: "bearShortOnly", label: "Short only in bear markets", hint: "SQQQ only while QQQ is below its 200-day average; otherwise T-bills", type: "switch" },
       { key: "jepqRouteIncome", label: "Route anchor income into TQQQ", type: "switch" } ] },
     { title: "Taxes", items: [
       { key: "accountType", label: "Account type", type: "select", options: ["taxable", "taxAdvantaged"], optionLabels: ACCT_LABELS },
@@ -220,22 +225,23 @@
   function updateSummary() {
     const p = params, anchor = 100 - p.enginePct, aLab = ALABEL(p.anchorKey);
     const _st = $("subTitle");
-    if (_st) _st.innerHTML = p.enginePct + "% Engine (TQQQ/SQQQ) + " + anchor + "% " + aLab + " anchor · " + (p.safetySwitch ? "VIX safety &rarr; TLT · " : "") + (p.whipsaw ? "whipsaw &rarr; TLT · " : "") + (p.accountType === "taxable" ? "after-tax · " : "") + "vs QQQ &amp; TQQQ";
+    if (_st) _st.innerHTML = p.enginePct + "% Engine (TQQQ/SQQQ) + " + anchor + "% " + aLab + " anchor · " + (p.safetySwitch ? "VIX safety &rarr; TLT · " : "") + (p.bearShortOnly ? "bear-only shorts · " : "") + (p.whipsaw ? "whipsaw &rarr; TLT · " : "") + (p.accountType === "taxable" ? "after-tax · " : "") + "vs QQQ &amp; TQQQ";
     const sweep = p.jepqRouteIncome ? `${aLab}'s ~${p.anchorYield}%/yr income is swept into TQQQ` : `${aLab}'s income stays in ${aLab}`;
     const veto = p.vetoRsiOversold ? `If RSI &lt; <b>${p.rsiOversold}</b> the hedge is <b>vetoed</b>.` : `Oversold veto <b>off</b>.`;
     const safety = p.safetySwitch ? `If <b>VIX</b> &gt; <b>${p.vixThresh}</b>, the SQQQ hedge goes to <b>TLT</b>.` : `VIX safety switch <b>off</b>.`;
     let whip = p.whipsaw ? `<b>Whipsaw filter ON</b> (${p.whipsawDetector}): in choppy markets the entire engine parks in <b>TLT</b>.` : `Whipsaw filter <b>off</b>.`;
+    const bear = p.bearShortOnly ? ` SQQQ is held only while <b>QQQ is below its 200-day average</b>; otherwise that share sits in T-bills (<b>BIL</b>).` : "";
     const cadence = p.rebalance === "signal"
       ? `Evaluated <b>daily</b>; trades only when holdings differ from target by more than <b>${p.rebalanceBand}%</b>`
       : `Rebalanced <b>${p.rebalance}</b>`;
-    const timing = p.executeTiming === "sameClose" ? "modeled at the final close (approximation only, the Worker uses provisional quotes 9–20 minutes earlier)" : "executed at the next session's open (overnight gap included, like the live account)";
+    const timing = p.executeTiming === "sameClose" ? (p.closeFill === "exact" ? "modeled at the exact close (<b>overstates returns</b>: the Worker decides 9–20 minutes earlier)" : "decided and filled about 15 minutes before the close, with the rest of the day simulated (median of 15 runs)") : "executed at the next session's open (overnight gap included, like the live account)";
     const taxLine = p.accountType === "taxable"
       ? `<b>Taxable account:</b> short-term gains taxed at <b>${p.stRate}%</b>, long-term at <b>${p.ltRate}%</b>, income at <b>${p.incomeRate}%</b>. All performance below is <b>after-tax</b>.`
       : `<b>Tax-advantaged account</b> (IRA/401k) — no taxes modeled.`;
     $("summary").innerHTML =
       `Capital splits <b>${anchor}%</b> into <b>${aLab}</b> and <b>${p.enginePct}%</b> rotating between TQQQ and SQQQ by a 0–1 hedge score ` +
-      `(+${p.wTrend} below ${p.smaWindow}d SMA, +${p.wVol} if ${p.volWindow}d vol &gt; ${p.volThresh}%, +${p.wRsiHot} if RSI&gt;${p.rsiOverheat}, ${p.wRsiCold} if RSI&lt;${p.rsiOversold}). ` +
-      `${whip} ${veto} ${safety} ${cadence}, ${timing}; ${sweep}. Costs <b>${p.tradingCostBps} bps</b>/rebalance. ${taxLine}`;
+      `(+${p.wTrend} below ${p.smaWindow}d SMA${p.trendBuffer > 0 ? ` with a ${p.trendBuffer}% buffer` : ""}, +${p.wVol} if ${p.volWindow}d vol &gt; ${p.volThresh}%, +${p.wRsiHot} if RSI&gt;${p.rsiOverheat}, ${p.wRsiCold} if RSI&lt;${p.rsiOversold}). ` +
+      `${whip} ${veto} ${safety}${bear} ${cadence}, ${timing}; ${sweep}. Costs <b>${p.tradingCostBps} bps</b>/rebalance. ${taxLine}`;
   }
 
   const NUM_FIELDS = {
@@ -245,7 +251,7 @@
     overbought: "rsiOverheat", overheat: "rsiOverheat", oversold: "rsiOversold",
     cost: "tradingCostBps", commission: "tradingCostBps", bps: "tradingCostBps", fee: "extraMgmtFeePct",
     yield: "anchorYield", income: "anchorYield", riskfree: "riskFreePct", capital: "initialCapital",
-    band: "rebalanceBand", "short-term": "stRate", shortterm: "stRate", "long-term": "ltRate", longterm: "ltRate", incometax: "incomeRate"
+    band: "rebalanceBand", buffer: "trendBuffer", "short-term": "stRate", shortterm: "stRate", "long-term": "ltRate", longterm: "ltRate", incometax: "incomeRate"
   };
   function num1(s) { const m = String(s).match(/-?\d+(\.\d+)?/); return m ? +m[0] : null; }
   function parseNL(text) {
@@ -269,6 +275,7 @@
     const onoff = re => { const m = t.match(re); if (!m) return null; const seg = t.slice(Math.max(0, m.index - 12), m.index + m[0].length + 6); return /\b(off|disable|stop|no|without|remove)\b/.test(seg) ? false : true; };
     let v;
     if ((v = onoff(/safety switch|vix switch/)) !== null) patch.safetySwitch = v;
+    if ((v = onoff(/bear.?(market)?.?only|short only in bear/)) !== null) patch.bearShortOnly = v;
     if ((v = onoff(/\bveto\b/)) !== null) patch.vetoRsiOversold = v;
     if (/route|sweep|reinvest/.test(t) && /income/.test(t)) patch.jepqRouteIncome = onoff(/income/) !== false;
     let m;
@@ -321,8 +328,8 @@
         const schema = Object.keys(DEFAULTS).filter(k => k !== "lookup").map(k => k + (RANGES[k] ? `[${RANGES[k][0]}..${RANGES[k][1]}]` : "")).join(", ");
         const prompt =
           `Translate a plain-English request into a JSON patch of strategy parameters.\nAllowed keys: ${schema}. ` +
-          `Booleans: vetoRsiOversold, safetySwitch, jepqRouteIncome, whipsaw. anchorKey in ${ANCHOR_KEYS.join("|")} (adx=Adams equity fund). ` +
-          `rebalance is "weekly"|"monthly"|"daily"|"signal". executeTiming is "nextOpen"|"sameClose". accountType is "taxable"|"taxAdvantaged". ` +
+          `Booleans: vetoRsiOversold, safetySwitch, jepqRouteIncome, whipsaw, bearShortOnly. anchorKey in ${ANCHOR_KEYS.join("|")} (adx=Adams equity fund). ` +
+          `rebalance is "weekly"|"monthly"|"daily"|"signal". executeTiming is "nextOpen"|"sameClose". closeFill is "realistic"|"exact". trendBuffer=% past the SMA before the trend flips. accountType is "taxable"|"taxAdvantaged". ` +
           `whipsawDetector is "both"|"either"|"adx"|"er". enginePct=% in TQQQ/SQQQ (rest is anchor).\nCurrent: ${JSON.stringify(readParams())}.\nRequest: "${text}".\nReply with ONLY a JSON object of keys to change.`;
         const res = await window.cowork.askClaude(prompt, []);
         const txt = typeof res === "string" ? res : (res && (res.text || res.content || JSON.stringify(res)));
@@ -377,6 +384,7 @@
         return {v,run};
       });
       $("windowNote").textContent="Chart "+cur.bt.dates[0]+" – "+cur.bt.dates.at(-1)+" · Latest target "+D.dates.at(-1)+" · "+TIMING_LABELS[p.executeTiming]+
+        (cur.bt.lateRange?" · Fills simulated: median of "+cur.bt.lateRange.paths+" runs, which ended between "+moneyShort(cur.bt.lateRange.low)+" and "+moneyShort(cur.bt.lateRange.high)+(cur.taxable?" before tax":""):"")+
         (cur.bt.anchorFallbackDays?" · Anchor uses close-to-close returns for "+cur.bt.anchorFallbackDays+" sessions without opening prices":"")+
         (cur.taxable?" · Strategy taxes realized gains and income. Benchmarks assume liquidation.":"");
       $("btnPdf").disabled=$("btnExportMd").disabled=false; $("btnPaperExec").disabled=false;
@@ -458,6 +466,7 @@
       ds.push(series("tqqq", "#2563eb", "TQQQ"));
       ds.push(series("sqqq", "#dc2626", "SQQQ"));
       ds.push(series("tlt", "#7c3aed", "TLT"));
+      if (cur.bt.stats.avgBil > 0) ds.push(series("bil", "#0d9488", "BIL"));
       ds.push(series("jepq", "#16a34a", ALABEL(p.anchorKey)));
     }
     const isDD = type === "drawdown", isAlloc = type === "alloc";
@@ -545,7 +554,7 @@
       exRow("Total taxes paid", c => `<td>${c.strat ? moneyShort(c.tax.total) : (c.benchTax != null ? moneyShort(c.benchTax) : "&mdash;")}</td>`);
       exRow("% gains short-term", c => `<td>${c.strat ? pct(c.tax.pctShortTerm) : c.benchShort == null ? "&mdash;" : pct(c.benchShort)}</td>`, "leveraged-ETF tax penalty");
     }
-    exRow("Avg SQQQ / TLT hedge", c => `<td>${c.st ? (c.st.avgSqqq * 100).toFixed(1) + "% / " + (c.st.avgTlt * 100).toFixed(1) + "%" : "&mdash;"}</td>`, "strategy only");
+    exRow("Avg SQQQ / TLT / BIL hedge", c => `<td>${c.st ? (c.st.avgSqqq * 100).toFixed(1) + "% / " + (c.st.avgTlt * 100).toFixed(1) + "% / " + (c.st.avgBil * 100).toFixed(1) + "%" : "&mdash;"}</td>`, "strategy only");
     exRow("% time hedged", c => `<td>${c.st ? (c.st.pctHedged * 100).toFixed(0) + "%" : "&mdash;"}</td>`);
     exRow("Evaluations", c => `<td>${c.st ? c.st.evaluations : "&mdash;"}</td>`);
     exRow("Rebalances / cost", c => `<td>${c.st ? c.st.rebalCount + " / " + moneyShort(c.st.costSum) : "&mdash;"}</td>`);
@@ -581,18 +590,19 @@
     $("sigState").innerHTML = `<span class="dot" style="background:${color}"></span>${tw.whip ? "Whipsaw &rarr; TLT" : state}`;
     $("sigScore").textContent = tw.h.toFixed(2);
     $("signalAsOf").textContent = "(as of " + D.dates[i] + ")";
-    const segs = [["TQQQ", tw.tqqq, "#2563eb"], ["SQQQ", tw.sqqq, "#dc2626"], ["TLT", tw.tlt, "#7c3aed"], [aLab, tw.jepq, "#16a34a"]].filter(s => s[1] > 0.001);
+    const segs = [["TQQQ", tw.tqqq, "#2563eb"], ["SQQQ", tw.sqqq, "#dc2626"], ["TLT", tw.tlt, "#7c3aed"], ["BIL", tw.bil, "#0d9488"], [aLab, tw.jepq, "#16a34a"]].filter(s => s[1] > 0.001);
     $("sigAlloc").innerHTML = segs.map(([n, w, c]) => `<span style="width:${(w * 100).toFixed(1)}%;background:${c}">${w >= 0.08 ? n + " " + (w * 100).toFixed(0) + "%" : ""}</span>`).join("");
-    const parts = [`Trend ${tw.price < tw.sma ? "below" : "above"} ${p.smaWindow}d`, `vol ${tw.vol == null ? "?" : tw.vol.toFixed(0)}%`, `RSI ${tw.rsi == null ? "?" : tw.rsi.toFixed(0)}`, `ADX ${tw.adx == null ? "?" : tw.adx.toFixed(0)}`, `ER ${tw.er == null ? "?" : tw.er.toFixed(2)}`, `VIX ${tw.vix == null ? "?" : tw.vix.toFixed(0)}`];
+    const parts = [`Trend ${tw.below ? "below" : "above"} ${p.smaWindow}d${p.trendBuffer > 0 ? " (" + p.trendBuffer + "% buffer)" : ""}`, `vol ${tw.vol == null ? "?" : tw.vol.toFixed(0)}%`, `RSI ${tw.rsi == null ? "?" : tw.rsi.toFixed(0)}`, `ADX ${tw.adx == null ? "?" : tw.adx.toFixed(0)}`, `ER ${tw.er == null ? "?" : tw.er.toFixed(2)}`, `VIX ${tw.vix == null ? "?" : tw.vix.toFixed(0)}`];
     if (tw.whip) parts.push("<b>whipsaw&rarr;TLT</b>");
     if (tw.safety) parts.push("<b>VIX safety&rarr;TLT</b>");
+    if (tw.cashHedge) parts.push("<b>QQQ above 200d: hedge in T-bills</b>");
     if (tw.vetoed) parts.push("<b>oversold veto</b>");
     $("sigBreak").innerHTML = segs.map(([n, w, c]) => `<span style="color:${c};font-weight:700">${n} ${(w * 100).toFixed(0)}%</span>`).join(" &middot; ") + " &nbsp;|&nbsp; " + parts.join(" &middot; ");
     const delta=E.targetChange(E.targetWeights(i-1,ind,D,p),tw,p);
     let note="Target change since prior close "+pct(delta.drift)+" · Alert threshold "+pct(delta.threshold);
     if(snapshot && snapshot.equity>0 && Array.isArray(snapshot.positions)){
       const held=Object.fromEntries(snapshot.positions.map(x=>[x.symbol,x.market_value/snapshot.equity]));
-      const drift=E.weightDrift(held,{TQQQ:tw.tqqq,SQQQ:tw.sqqq,TLT:tw.tlt,[aLab]:tw.jepq});
+      const drift=E.weightDrift(held,{TQQQ:tw.tqqq,SQQQ:tw.sqqq,TLT:tw.tlt,BIL:tw.bil,[aLab]:tw.jepq});
       note+=" · Holdings vs preview "+pct(drift)+" as of "+snapshot.time;
     }else note+=" · Holdings drift unavailable";
     $("sigRebal").textContent=note;
@@ -694,11 +704,12 @@
       ["Backtest window", p.startDate + " to " + p.endDate],
       ["Starting capital", "$" + (+p.initialCapital).toLocaleString()],
       ["Engine / anchor", p.enginePct + "% TQQQ-SQQQ / " + (100 - p.enginePct) + "% " + ALABEL(p.anchorKey) + " (yield " + p.anchorYield + "%)"],
-      ["Rebalance", p.rebalance + ", " + (p.executeTiming === "sameClose" ? "same day, ~15 min before close" : "next session's open") + (p.rebalance === "signal" ? ", band " + p.rebalanceBand + "%" : "")],
-      ["Trend / vol / RSI", "SMA " + p.smaWindow + "d; vol>" + p.volThresh + "% (win " + p.volWindow + "); RSI(" + p.rsiWindow + ") OB " + p.rsiOverheat + "/OS " + p.rsiOversold],
+      ["Rebalance", p.rebalance + ", " + (p.executeTiming === "sameClose" ? "same day, ~15 min before close (backtest fills: " + p.closeFill + ")" : "next session's open") + (p.rebalance === "signal" ? ", band " + p.rebalanceBand + "%" : "")],
+      ["Trend / vol / RSI", "SMA " + p.smaWindow + "d" + (p.trendBuffer > 0 ? " with " + p.trendBuffer + "% buffer" : "") + "; vol>" + p.volThresh + "% (win " + p.volWindow + "); RSI(" + p.rsiWindow + ") OB " + p.rsiOverheat + "/OS " + p.rsiOversold],
       ["Hedge weights", "trend " + p.wTrend + ", vol " + p.wVol + ", OB " + p.wRsiHot + ", OS " + p.wRsiCold],
       ["Whipsaw filter", p.whipsaw ? "ON (" + p.whipsawDetector + "; ADX<" + p.adxThresh + ", ER<" + p.erThresh + ")" : "off"],
       ["VIX safety / veto", (p.safetySwitch ? "VIX>" + p.vixThresh + " to TLT" : "off") + " / " + (p.vetoRsiOversold ? "oversold veto on" : "off")],
+      ["Short only in bear markets", p.bearShortOnly ? "ON (SQQQ only with QQQ below its 200-day average, else BIL)" : "off"],
       ["Anchor income", p.jepqRouteIncome ? "swept into TQQQ" : "kept in anchor"],
       ["Account / taxes", p.accountType === "taxable" ? "Taxable (ST " + p.stRate + "%, LT " + p.ltRate + "%, income " + p.incomeRate + "%)" : "Tax-advantaged (no tax)"],
       ["Costs", p.tradingCostBps + " bps/rebalance" + (p.extraMgmtFeePct > 0 ? ", " + p.extraMgmtFeePct + "%/yr fee" : "")]
@@ -812,7 +823,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   function targetsForParams(p) {
     const run = buildRun(p); if (run.error) return [];
     const tw = E.targetWeights(D.dates.length - 1, run.bt.ind, D, p);
-    return [["TQQQ", tw.tqqq], ["SQQQ", tw.sqqq], ["TLT", tw.tlt], [ALABEL(p.anchorKey), tw.jepq]].filter(x => x[1] > 0).map(x => ({ symbol: x[0], weight: x[1] }));
+    return [["TQQQ", tw.tqqq], ["SQQQ", tw.sqqq], ["TLT", tw.tlt], ["BIL", tw.bil], [ALABEL(p.anchorKey), tw.jepq]].filter(x => x[1] > 0).map(x => ({ symbol: x[0], weight: x[1] }));
   }
   function currentTargets() { return lastRun ? targetsForParams(readParams()) : []; }
   let revision=null, snapshot=null;
@@ -826,7 +837,8 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     const a=localSelection();
     if(!workerActive)return "";
     if(!a)return "Local selection missing. Review the active strategy.";
-    const differs=b=>!b||b.name!==workerActive.name||Object.keys(workerActive.params).some(k=>!["startDate","endDate"].includes(k)&&JSON.stringify(b.params[k])!==JSON.stringify(workerActive.params[k]));
+    const full=x=>({...DEFAULTS,...x.params}), want=full(workerActive);   // settings missing on either side count as their defaults
+    const differs=b=>!b||b.name!==workerActive.name||Object.keys(want).some(k=>!["startDate","endDate"].includes(k)&&JSON.stringify(full(b)[k])!==JSON.stringify(want[k]));
     if(differs(a))return "Local selection differs from the Worker. Review before submitting.";
     const remote=backup?.remote?.();
     const saved=a.id?versions.find(x=>x.id===a.id):versions.find(x=>x.name===a.name);
@@ -889,7 +901,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
         if (k >= 0 && workerActive) {
           const since = new Date(h.timestamp[k] * 1000).toLocaleDateString("en-CA", { timeZone: "America/New_York" });
           const ak = String(paperActiveParams().params.anchorKey || "jepq").toUpperCase();
-          div = await paperFetch("/dividends?since=" + since + "&symbols=TQQQ,SQQQ,TLT,QQQ," + ak);
+          div = await paperFetch("/dividends?since=" + since + "&symbols=" + [...new Set(["TQQQ", "SQQQ", "TLT", "QQQ", "BIL", ak])]);
         }
       } catch (e) { div = { error: e.message }; }
       let fills = null;   // every fill since the account started, for the FIFO tax estimate
@@ -971,7 +983,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     const ak = String(anchorKey || "jepq"), AK = ak.toUpperCase(), anchor = (D.anchors && D.anchors[ak]) || D.jepq;
     return { tqqq_px: scale(D.tqqq, "TQQQ"), sqqq_px: scale(D.sqqq, "SQQQ"), tlt_px: scale(D.tlt, "TLT"),
              tqqq_open_px: scale(D.tqqq_open, "TQQQ"), sqqq_open_px: scale(D.sqqq_open, "SQQQ"), tlt_open_px: scale(D.tlt_open, "TLT"),
-             anchor_px: scale(anchor, AK), qqq_px: scale(D.qqq, "QQQ"), symbols: Object.keys(bySym) };
+             anchor_px: scale(anchor, AK), bil_px: scale(D.anchors && D.anchors.bil, "BIL"), qqq_px: scale(D.qqq, "QQQ"), symbols: Object.keys(bySym) };
   }
   function renderPaperAccount(d, div, fills) {
     const host = $("paperAccount"); if (!host) return;
@@ -1013,7 +1025,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
         const sum = arr => { const m = {}; arr.forEach(x => m[x.symbol] = (m[x.symbol] || 0) + 1); return Object.keys(m).map(s => s + " ×" + m[s]).join(", "); };
         if (miss.length && workerActive) PXD = priceOnly(miss, paperActiveParams().params.anchorKey);
         divLine = (pending.length ? 'Provisional comparison while dividends are pending. ' : '') + "Dividends since " + div.since + ": Alpaca credited " + (dist.length - miss.length) + " of " + dist.length + " distributions (" + money(div.credited.reduce((s, x) => s + (x.amount || 0), 0)) + ")" +
-          (miss.length ? "; <b>not credited</b>: " + sum(miss) + (pending.length ? " (" + pending.length + " recent — may still be paid)" : "") + ", so the simulated and buy-and-hold lines use price-only returns for those." : "; lines use total return.");
+          (miss.length ? "; <b>not credited</b>: " + sum(miss) + " — the simulated and buy-and-hold lines use price-only returns for those" + (pending.length ? ". Of these, " + sum(pending) + " went ex-dividend in the last 3 weeks and may still be paid." : ".") : "; lines use total return.");
       } else divLine = "Dividend verification unavailable. Comparisons suspended.";
       if (comparable && start && workerActive && idx[start] != null) {
         const head = [start+" through "+end+" · actual " + pct(lastA / eq[i0] - 1)];
@@ -1030,7 +1042,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
         if (sinceDay) { const k = labels.findIndex((x, n) => n >= i0 && x >= sinceDay); if (k >= 0) j0 = Math.max(i0, k - 1); }   // start at the prior close
         const sStart = labels[j0];
         if ((!sinceDay||sinceDay<=end)&&eq[j0]>0&&idx[sStart]!=null&&sStart<end) {
-          const simP = { ...a.params, startDate: sStart, endDate: end, initialCapital: eq[j0], accountType: "taxAdvantaged", tradingCostBps: 0 };
+          const simP = { ...a.params, startDate: sStart, endDate: end, initialCapital: eq[j0], accountType: "taxAdvantaged", tradingCostBps: 0, closeFill: "exact" };   // a few weeks: one simulated fill path would be noise
           const bt = E.runBacktest(PXD ? { ...D, ...PXD } : D, simP);
           if (PXD && !bt.error) {   // what the dividends would have been worth over the same window
             const tr = E.runBacktest(D, simP);

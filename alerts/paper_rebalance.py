@@ -71,7 +71,7 @@ def test_only(mode):
     ref = "test-" + os.environ.get("GITHUB_RUN_ID", str(int(dt.datetime.now().timestamp())))
     subject = "[TEST ONLY] " + ref + " - " + active["name"]
     target = " | ".join(f"{label} {tw[key]*100:.2f}%" for key,label in
-        (("tqqq","TQQQ"), ("sqqq","SQQQ"), ("tlt","TLT"), ("jepq",p["anchorKey"].upper())))
+        (("tqqq","TQQQ"), ("sqqq","SQQQ"), ("tlt","TLT"), ("bil","BIL"), ("jepq",p["anchorKey"].upper())))
     body = (f"{subject}\nNotification check only. No orders.\nAs of {date} close\n"
             f"{tw['state']} | Hedge score {tw['h']:.2f}\n{target}\n{signals}")
     print("Notification-only test", ref, date)

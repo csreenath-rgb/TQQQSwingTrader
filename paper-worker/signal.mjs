@@ -11,7 +11,8 @@ export const ENGINE_DEFAULTS = {
   rsiWindow: 14, rsiOverheat: 75, rsiOversold: 30, wTrend: 0.4, wVol: 0.3, wRsiHot: 0.3, wRsiCold: -0.3, vixThresh: 40,
   lookup: [{ h: 0, f: 0 }, { h: 0.3, f: 0.2143 }, { h: 0.4, f: 0.4 }, { h: 0.7, f: 0.7143 }, { h: 1, f: 1 }],
   vetoRsiOversold: true, safetySwitch: true, whipsaw: false, whipsawDetector: "both",
-  adxWindow: 14, adxThresh: 20, erWindow: 10, erThresh: 0.30, rebalance: "weekly", rebalanceBand: 5
+  adxWindow: 14, adxThresh: 20, erWindow: 10, erThresh: 0.30, rebalance: "weekly", rebalanceBand: 5,
+  trendBuffer: 0, bearShortOnly: false
 };
 
 // Calendar date (YYYY-MM-DD) in US Eastern time for a millisecond timestamp.
@@ -38,11 +39,13 @@ export function parseYahoo(j) {
 // Sessions strictly before `today`, keyed by TQQQ's adjusted close. Yahoo occasionally returns a bar with a
 // missing field (this skipped the 2026-12-23 trade): a missing high/low/close is filled from the close / adjusted
 // close, and a missing VIX carries the previous value forward. `filled` counts repairs; `lastVixFilled` lets the
-// caller refuse to act when the LATEST VIX is a carried-forward value.
-export function buildSeries(T, V, today) {
+// caller refuse to act when the LATEST VIX is a carried-forward value. QQQ (Q) is only passed for strategies that
+// short in bear markets only; a missing LATEST QQQ price stays null, so computeTarget refuses to act on it.
+export function buildSeries(T, V, today, Q) {
   const all = Object.keys(T.adj).filter(d => d < today && T.adj[d] != null).sort();
   const out = { dates: [], tqqq: [], tqqq_high: [], tqqq_low: [], tqqq_close: [], vix: [], filled: 0, repairedDates: [], lastVixFilled: false };
   let ratio = null, vix = null;   // ratio = close / adjusted close from the last complete bar
+  let qqq = null; if (Q) out.qqq = [];
   for (const d of all) {
     const adj = T.adj[d];
     let close = T.close[d], fill = false;
@@ -50,6 +53,7 @@ export function buildSeries(T, V, today) {
     const high = T.high[d] != null ? T.high[d] : (fill = true, close), low = T.low[d] != null ? T.low[d] : (fill = true, close);
     let vixFilled = false;
     if (V.adj[d] != null) vix = V.adj[d]; else if (vix != null) { vixFilled = true; fill = true; } else continue;   // no VIX yet
+    if (Q) { if (Q.adj[d] != null) qqq = Q.adj[d]; else fill = true; out.qqq.push(Q.adj[d] == null && d === all[all.length - 1] ? null : qqq); }
     out.dates.push(d); out.tqqq.push(adj); out.tqqq_close.push(close); out.tqqq_high.push(Math.max(high, close)); out.tqqq_low.push(Math.min(low, close)); out.vix.push(vix);
     if (fill) {out.filled++;out.repairedDates.push(d);}
     out.lastVixFilled = vixFilled;
@@ -62,7 +66,7 @@ export function seriesFromDataset(d, today) {
   const idx = []; d.dates.forEach((x, i) => { if (x < today) idx.push(i); });
   const pick = a => idx.map(i => a[i]);
   return { dates: pick(d.dates), tqqq: pick(d.tqqq), tqqq_high: pick(d.tqqq_high), tqqq_low: pick(d.tqqq_low),
-           tqqq_close: pick(d.tqqq_close), vix: pick(d.vix) };
+           tqqq_close: pick(d.tqqq_close), vix: pick(d.vix), ...(d.qqq ? { qqq: pick(d.qqq) } : {}) };
 }
 
 // Target weights for the latest completed session — identical call to the backtest's targetWeights.
@@ -70,8 +74,8 @@ export function validateSessions(series,calendar,last) {
   const expected=calendar.filter(x=>x<=last);
   if(expected.length<151||expected.at(-1)!==last||expected.some((x,i)=>i&&x<=expected[i-1]))
     throw Error("Invalid trading calendar through "+last);
-  // Yahoo supplies 420 calendar days and the fallback supplies 320 sessions.
-  // Validate the whole overlapping window, including the recursive indicator seed.
+  // Validate every session the calendar covers (about 340), including the recursive indicator seed. Older Yahoo and
+  // fallback rows (about 620 sessions in total) are only run-up for the trend buffer.
   const required=expected.slice(-Math.max(280,series.dates.length));
   const observed=series.dates.filter(x=>x>=required[0]);
   const bad=required.find((x,i)=>x!==observed[i]);
@@ -84,13 +88,11 @@ export function computeTarget(series, p) {
   const windows=[p.smaWindow,p.volWindow,p.rsiWindow,p.adxWindow??14,p.erWindow??10];
   if(windows.some(w=>!Number.isInteger(w)||w<1)||n<E.warmup(p))
     throw Error("Insufficient indicator history or invalid window");
-  for(const key of ["tqqq","tqqq_high","tqqq_low","tqqq_close","vix"]){
+  for(const key of ["tqqq","tqqq_high","tqqq_low","tqqq_close","vix",...(p.bearShortOnly?["qqq"]:[])]){
     const values=series[key];
     if(values?.length!==n||values.some(x=>!Number.isFinite(x)||x<=0))throw Error("Invalid signal data for "+key);
   }
-  const ind = E.computeIndicators(series.tqqq, p.smaWindow, p.rsiWindow, p.volWindow);
-  ind.adx = E.computeADX(series.tqqq_high, series.tqqq_low, series.tqqq_close, p.adxWindow || 14);
-  ind.er = E.computeER(series.tqqq, p.erWindow || 10);
+  const ind = E.signalIndicators(series, p);
   const required=[ind.sma,ind.vol,ind.rsi];
   if(p.whipsaw&&p.whipsawDetector!=="er")required.push(ind.adx);
   if(p.whipsaw&&p.whipsawDetector!=="adx")required.push(ind.er);
@@ -99,7 +101,7 @@ export function computeTarget(series, p) {
 }
 
 export function toTargets(tw, anchorKey) {
-  return [["TQQQ", tw.tqqq], ["SQQQ", tw.sqqq], ["TLT", tw.tlt], [String(anchorKey || "jepq").toUpperCase(), tw.jepq]]
+  return [["TQQQ", tw.tqqq], ["SQQQ", tw.sqqq], ["TLT", tw.tlt], ["BIL", tw.bil], [String(anchorKey || "jepq").toUpperCase(), tw.jepq]]
     .filter(x => x[1] > 0).map(x => ({ symbol: x[0], weight: x[1] }));
 }
 

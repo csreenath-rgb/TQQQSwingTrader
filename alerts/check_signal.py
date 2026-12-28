@@ -109,8 +109,20 @@ def whipsaw(adx,er,p):
 def state_label(h):
     return "Bull Run" if h<=0.001 else "Weakness" if h<0.35 else "Bear Entry" if h<0.55 else "Full Crash" if h<0.85 else "Panic"
 
-def target(price,sma,rsi,vol,vix,adx,er,p):
-    trend=p["wTrend"] if (sma is not None and price<sma) else 0
+def trend_state(prices,sma,buffer):
+    """Below-average flag; with a buffer it flips only when price is more than buffer% past the average."""
+    out=[None]*len(prices); prev=None
+    for i,(x,m) in enumerate(zip(prices,sma)):
+        if m is None: continue
+        if not buffer or prev is None: prev=x<m
+        elif prev: prev=not x>m*(1+buffer/100)
+        else: prev=x<m*(1-buffer/100)
+        out[i]=prev
+    return out
+
+def target(price,sma,rsi,vol,vix,adx,er,p,below=None,bear=None):
+    if below is None: below=sma is not None and price<sma
+    trend=p["wTrend"] if below else 0
     volt=p["wVol"] if (vol is not None and vol>p["volThresh"]) else 0
     rt=0
     if rsi is not None:
@@ -120,17 +132,22 @@ def target(price,sma,rsi,vol,vix,adx,er,p):
     vetoed=p.get("vetoRsiOversold") and rsi is not None and rsi<p["rsiOversold"]
     if vetoed: h=0.0
     eng=p["enginePct"]/100.0; sf=lookup_sqqq(h,p["lookup"])
-    wT,wS,wJ,wTLT=eng*(1-sf),eng*sf,1-eng,0.0
-    whip=whipsaw(adx,er,p); safety=False
+    wT,wS,wJ,wTLT,wB=eng*(1-sf),eng*sf,1-eng,0.0,0.0
+    whip=whipsaw(adx,er,p); safety=False; cash=False
     if whip: wTLT,wT,wS=eng,0.0,0.0
+    elif p.get("bearShortOnly") and not bear:
+        cash=wS>0
+        if p.get("anchorKey")=="bil": wJ+=wS
+        else: wB=wS
+        wS=0.0
     else:
         safety=p.get("safetySwitch") and vix is not None and vix>p["vixThresh"]
         if safety: wTLT,wS=wS,0.0
-    return dict(h=h,tqqq=wT,sqqq=wS,jepq=wJ,tlt=wTLT,rsi=rsi,vol=vol,vix=vix,adx=adx,er=er,
-                price=price,sma=sma,vetoed=vetoed,safety=safety,whip=whip,state=state_label(h))
+    return dict(h=h,tqqq=wT,sqqq=wS,jepq=wJ,tlt=wTLT,bil=wB,rsi=rsi,vol=vol,vix=vix,adx=adx,er=er,
+                price=price,sma=sma,vetoed=vetoed,safety=safety,whip=whip,cash=cash,below=below,state=state_label(h))
 
 def pctw(w,alab):
-    parts=[("TQQQ",w["tqqq"]),("SQQQ",w["sqqq"]),("TLT",w["tlt"]),(alab,w["jepq"])]
+    parts=[("TQQQ",w["tqqq"]),("SQQQ",w["sqqq"]),("TLT",w["tlt"]),("BIL",w.get("bil",0)),(alab,w["jepq"])]
     return " | ".join(f"{n} {round(v*100)}%" for n,v in parts if v>0.001)
 
 def telegram_receipt(text):
@@ -291,26 +308,30 @@ def fetch_data(data_file):
         with open(data_file, encoding="utf-8") as source:
             d = json.load(source)
         dates = d["dates"]
-        return dates, d["tqqq"], d["vix"], d["tqqq_high"], d["tqqq_low"], d["tqqq_close"]
-    T = yahoo("TQQQ", ohlc=True); V = yahoo("^VIX")
-    dates = sorted(x for x in T["adj"] if x in V["adj"] and x in T["high"])
+        return dates, d["tqqq"], d["vix"], d["tqqq_high"], d["tqqq_low"], d["tqqq_close"], d.get("qqq")
+    T = yahoo("TQQQ", ohlc=True); V = yahoo("^VIX"); Q = yahoo("QQQ")
+    dates = sorted(x for x in T["adj"] if x in V["adj"] and x in T["high"] and x in Q["adj"])
     sys.path.insert(0,os.path.dirname(HERE))
     from scripts.market_sessions import completed_sessions, require_sessions
     start=(dt.datetime.now(dt.timezone.utc).date()-dt.timedelta(days=420)).isoformat()
     require_sessions([x for x in dates if x>=start],completed_sessions(start))
     return (dates, [T["adj"][x] for x in dates], [V["adj"][x] for x in dates],
-            [T["high"][x] for x in dates], [T["low"][x] for x in dates], [T["close"][x] for x in dates])
+            [T["high"][x] for x in dates], [T["low"][x] for x in dates], [T["close"][x] for x in dates], [Q["adj"][x] for x in dates])
 
-def evaluate(p, dates, tq, vx, hi, lo, cl, at_index=None):
+def evaluate(p, dates, tq, vx, hi, lo, cl, qq=None, at_index=None):
     sma, rsi, vol = indicators(tq, int(p["smaWindow"]), int(p["rsiWindow"]), int(p["volWindow"]))
     adx = compute_adx(hi, lo, cl, int(p.get("adxWindow", 14)))
     er = compute_er(tq, int(p.get("erWindow", 10)))
     i = (len(dates) - 1) if at_index is None else (at_index % len(dates))
-    tw = target(tq[i], sma[i], rsi[i], vol[i], vx[i], adx[i], er[i], p)
-    bd = (f"trend {'BELOW' if (tw['sma'] and tw['price']<tw['sma']) else 'above'} {int(p['smaWindow'])}d SMA"
+    below = trend_state(tq, sma, float(p.get("trendBuffer") or 0)); bear = None
+    if p.get("bearShortOnly"):   # QQQ against its 200-day average
+        if not qq or i < 199: raise ValueError("Bear-market-only shorting needs 200 sessions of QQQ prices")
+        bear = qq[i] < sum(qq[i-199:i+1])/200
+    tw = target(tq[i], sma[i], rsi[i], vol[i], vx[i], adx[i], er[i], p, below[i], bear)
+    bd = (f"trend {'BELOW' if tw['below'] else 'above'} {int(p['smaWindow'])}d SMA"
           f" · vol {tw['vol']:.0f}% · RSI {tw['rsi']:.0f} · ADX {('%.0f'%tw['adx']) if tw['adx'] is not None else '?'}"
           f" · ER {('%.2f'%tw['er']) if tw['er'] is not None else '?'} · VIX {tw['vix']:.0f}"
-          + (" · WHIPSAW→TLT" if tw['whip'] else "") + (" · VIX-safety→TLT" if tw['safety'] else "")
+          + (" · WHIPSAW→TLT" if tw['whip'] else "") + (" · VIX-safety→TLT" if tw['safety'] else "") + (" · QQQ above 200d→hedge in T-bills" if tw['cash'] else "")
           + (" · OVERSOLD-VETO" if tw['vetoed'] else ""))
     return dates[i], tw, bd
 
@@ -319,7 +340,7 @@ def main():
     data_file = args[args.index("--data")+1] if "--data" in args else None
     at_index = int(args[args.index("--at-index")+1]) if "--at-index" in args else None
     strategies = load_strategies()
-    dates, tq, vx, hi, lo, cl = fetch_data(data_file)
+    dates, tq, vx, hi, lo, cl, qq = fetch_data(data_file)
     state = {}
     if os.path.exists(STATE):
         try: state = json.load(open(STATE))
@@ -346,7 +367,7 @@ def main():
                 raise ValueError("ambiguous name without ID")
             if not 5<=p["smaWindow"]<=250 or not 5<=p["volWindow"]<=120 or not 2<=p["rsiWindow"]<=50:
                 raise ValueError("unsupported signal window")
-            asof, tw, bd = evaluate(p, dates, tq, vx, hi, lo, cl, at_index)
+            asof, tw, bd = evaluate(p, dates, tq, vx, hi, lo, cl, qq, at_index)
         except (KeyError,IndexError,TypeError,ValueError,ArithmeticError) as exc:
             failures.append(f"{name} - {exc}")
             continue
@@ -358,7 +379,7 @@ def main():
                     sstate.pop(alias,None)
         else:
             name+=f" [{s['id']}]"
-        tgt = {k: round(tw[k],4) for k in ("tqqq","sqqq","jepq","tlt")}
+        tgt = {k: round(tw[k],4) for k in ("tqqq","sqqq","jepq","tlt","bil")}
         prev = prior or {}; pw_ = prev.get("target", {})
         drift = sum(abs(tgt[k]-pw_.get(k,0)) for k in tgt)
         thr = (float(p.get("rebalanceBand", 5)) / 100) if p.get("rebalance") == "signal" else 0.005

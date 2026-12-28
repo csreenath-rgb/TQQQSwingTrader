@@ -13,7 +13,9 @@ export const params = z.object({
   whipsaw: flag, whipsawDetector: word, adxWindow: number, adxThresh: number,
   erWindow: number, erThresh: number, rebalance: word, executeTiming: word,
   rebalanceBand: number, signalLagDays: number, accountType: word, stRate: number,
-  ltRate: number, incomeRate: number, tradingCostBps: number, extraMgmtFeePct: number, riskFreePct: number
+  ltRate: number, incomeRate: number, tradingCostBps: number, extraMgmtFeePct: number, riskFreePct: number,
+  // Added later: optional so versions saved before them stay valid.
+  trendBuffer: number.optional(), bearShortOnly: flag.optional(), closeFill: z.enum(["realistic", "exact"]).optional()
 }).strict();
 export const versionsSchema = z.array(z.object({
   id: z.string().regex(/^v\d+(_\d+)?$/),
