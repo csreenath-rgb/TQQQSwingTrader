@@ -5,7 +5,7 @@ import {prepare, snapshot, openOrders, validTargets, type Broker, type Planner, 
 
 type Action=Order & {client:string; orderId?:string; status:string; ok:boolean; filled:number};
 type Meta={session:string;revision:number;executionRevision?:number;strategy:string;trigger:string;signalDate?:string};
-type Job=Meta & {id:string;started:string;updated:string;status:string;error?:string;active:boolean;
+type Job=Meta & {monitoring?:boolean;id:string;started:string;updated:string;status:string;error?:string;active:boolean;
   targets:Target[];plan:Plan;band:number;equity:number;qty:Record<string,number>;results:Action[];attempts:number};
 type Services={db:D1Database;broker:Broker;planner:Planner;notify:(job:Job)=>Promise<void>};
 const dateET=(iso:string)=>new Date(iso).toLocaleDateString("en-CA",{timeZone:"America/New_York"});
@@ -14,6 +14,17 @@ const ticket=z.object({id:z.string().regex(/^[\w-]+$/),client_order_id:z.string(
 const clock=z.object({is_open:z.boolean(),timestamp:z.string(),next_open:z.string(),next_close:z.string()});
 const pending=new Set(["accepted","new","pending_new","partially_filled","accepted_for_bidding","pending_cancel"]);
 class Stop extends Error {}
+const unresolved=(a:Action)=>a.status==="confirming"||pending.has(a.status);
+async function reconcileTickets(job:Job,broker:Broker){
+  // A rejected sibling must never short-circuit reads of the remaining tickets.
+  const failures:unknown[]=[];
+  for(const a of job.results.filter(unresolved)){
+    try{
+      verify(a,await broker(a.orderId?"/v2/orders/"+a.orderId:"/v2/orders:by_client_order_id?client_order_id="+encodeURIComponent(a.client)));
+    }catch(error){failures.push(error)}
+  }
+  if(failures.length)throw failures.find(e=>e instanceof Stop)??failures[0];
+}
 function verify(a:Action,raw:unknown){
   const o=ticket.parse(raw);
   if(o.client_order_id!==a.client||o.symbol!==a.symbol||o.side!==a.side||(a.orderId&&o.id!==a.orderId))
@@ -63,6 +74,9 @@ async function advance(s:Services,day:string){
   if(!row)return;
   const job:Job=JSON.parse(row.body);
   const previous=job.status;
+  const ticketState=()=>JSON.stringify(job.results.map(a=>[a.orderId,a.status,a.filled]));
+  const before=ticketState();
+  const frozen=previous==="review";
   const executionRevision=job.executionRevision??job.revision;
   async function checkpoint(){
     const r=await db.prepare("UPDATE recovery SET body=? WHERE session=? AND lease=? AND expires>? AND EXISTS(SELECT 1 FROM paper_config WHERE COALESCE(json_extract(body,'$.executionRevision'),revision)=? AND id=1)")
@@ -71,14 +85,12 @@ async function advance(s:Services,day:string){
   }
   async function run():Promise<string>{
     validTargets(job.targets);
+    await reconcileTickets(job,broker);
+    if(frozen)return "review";
     const now=clock.parse(await broker("/v2/clock"));
     if(!Number.isFinite(Date.parse(now.timestamp))||!Number.isFinite(Date.parse(now.next_close))||Math.abs(Date.now()-Date.parse(now.timestamp))>60000)throw Error("Invalid market clock");
     const pre=!now.is_open&&dateET(now.next_open)===day&&Date.parse(now.next_open)>Date.parse(now.timestamp);
     const ended=dateET(now.timestamp)!==day||(!pre&&!now.is_open);
-    for(const a of job.results){
-      if(a.status==="waiting"||a.status==="filled")continue;
-      verify(a,await broker(a.orderId?"/v2/orders/"+a.orderId:"/v2/orders:by_client_order_id?client_order_id="+encodeURIComponent(a.client)));
-    }
     const cfg=await db.prepare("SELECT COALESCE(json_extract(body,'$.executionRevision'),revision) AS rev FROM paper_config WHERE id=1").first<{rev:number}>();
     if(cfg?.rev!==executionRevision)throw new Stop("Strategy changed during execution");
     const known=new Set(job.results.filter(a=>a.orderId).map(a=>a.orderId));
@@ -143,8 +155,9 @@ async function advance(s:Services,day:string){
       const size=a.notional?{notional:a.notional}:{qty:state.qty[a.symbol]};
       verify(a,await broker("/v2/orders","POST",{symbol:a.symbol,side:a.side,...size,type:"market",time_in_force:"day",client_order_id:a.client}));
       await checkpoint();
-      // Re-read prices before submitting another sale.
-      if(sellPhase&&queue.length>1)return run();
+      // Refresh order history, open orders, positions, cash and clock before
+      // the next submission. Pending buys must settle before cash is reused.
+      if(queue.length>1)return run();
     }
     if(queue.length){
       for(const a of queue)if(a.status!=="filled")verify(a,await broker("/v2/orders/"+a.orderId));
@@ -153,21 +166,22 @@ async function advance(s:Services,day:string){
     return sellPhase?"pending-sales":"pending-buys";
   }
   try{
-    delete job.error;
+    if(!frozen)delete job.error;
     job.status=await run();
     job.attempts=0;
   }catch(e){
     job.attempts++;
-    const stop=e instanceof Stop||job.attempts>=3;
+    const stop=frozen||e instanceof Stop||job.attempts>=3;
     job.status=stop?"review":"confirming";
-    job.error=e instanceof Stop?e.message:stop?"Broker state unverified after three checks. Review orders.":"Rechecking broker state. No blind retries.";
+    if(!frozen||e instanceof Stop)job.error=e instanceof Stop?e.message:stop?"Broker state unverified after three checks. Review orders.":"Rechecking broker state. No blind retries.";
   }
   job.active=!["filled","review","skipped-band","balanced"].includes(job.status);
+  job.monitoring=job.status==="review"&&job.results.some(unresolved);
   job.updated=new Date().toISOString();
-  const changed=job.status!==previous;
+  const changed=job.status!==previous||(frozen&&ticketState()!==before);
   if(changed)job.id=job.updated+"#"+job.status;
   const body=JSON.stringify(job);
-  const writes=[db.prepare("UPDATE recovery SET body=?,active=? WHERE session=? AND lease=?").bind(body,+job.active,day,key)];
+  const writes=[db.prepare("UPDATE recovery SET body=?,active=? WHERE session=? AND lease=?").bind(body,Number(job.active||job.monitoring),day,key)];
   if(changed)writes.push(db.prepare("INSERT INTO recovery_events(id,body) SELECT ?,body FROM recovery WHERE session=? AND lease=?").bind(job.id,day,key));
   writes.push(db.prepare("UPDATE recovery SET lease='',expires=0 WHERE session=? AND lease=?").bind(day,key));
   const saved=await db.batch(writes);
@@ -176,7 +190,7 @@ async function advance(s:Services,day:string){
   return job;
 }
 export async function resume(s:Services){
-  const rows=await s.db.prepare("SELECT session FROM recovery WHERE active=1 ORDER BY session DESC LIMIT 2").all<{session:string}>();
+  const rows=await s.db.prepare("SELECT session FROM recovery WHERE active=1 ORDER BY session DESC LIMIT 8").all<{session:string}>();
   for(const row of rows.results)await advance(s,row.session);
 }
 export async function tracking(db:D1Database){

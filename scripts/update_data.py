@@ -3,7 +3,7 @@
 Reconcile recent Yahoo Finance bars to data/strategy_data.json so the static dashboard always shows
 current data. The historical (proxy-spliced) portion is kept intact; only real recent bars are
 refreshed (all funds exist now, so no proxy is needed). New bars are scaled to the existing
-dividend-adjustment basis at the last common date so returns stay continuous. Stdlib only.
+dividend-adjustment basis at the last common date so returns stay continuous. Uses exchange-calendars for completed sessions.
 Run daily after close via .github/workflows/refresh-data.yml.
 """
 import math, os, sys, json, time, urllib.request
@@ -33,19 +33,29 @@ def main():
     SQ = yahoo("SQQQ", ohlc=True); TL = yahoo("TLT", ohlc=True); QQ = yahoo("QQQ")
     anc = {"jepq": "JEPQ", "jepi": "JEPI", "qyld": "QYLD", "schd": "SCHD", "bil": "BIL", "adx": "ADX"}
     ANC = {k: yahoo(t, ohlc=True) for k, t in anc.items()}
-    reconcile(d, T, V, SQ, TL, QQ, ANC)
+    if __package__:
+        from .market_sessions import completed_sessions
+    else:
+        from market_sessions import completed_sessions
+    reconcile(d,T,V,SQ,TL,QQ,ANC,completed_sessions(d["dates"][max(0,len(d["dates"])-41)]))
     json.dump(d, open(DATA,"w"), separators=(",",":"))
     write_tail(d)
     print("Reconciled", d["meta"]["quality"])
 
 
-def reconcile(d, T, V, SQ, TL, QQ, ANC):
+def reconcile(d, T, V, SQ, TL, QQ, ANC, expected=None):
     dates = d["dates"]
     if dates != sorted(set(dates)) or len(dates)<2:
         raise ValueError("Invalid stored calendar")
     cut = max(0, len(dates)-41)
     ref = dates[cut]
     sessions = sorted(set(dates[cut:]) | {x for s in (T, QQ, SQ, TL) for x in s["adj"] if x>=ref})
+    if expected is not None:
+        if __package__:
+            from .market_sessions import require_sessions
+        else:
+            from market_sessions import require_sessions
+        require_sessions(sessions,expected)
     def value(series, x):
         v = series.get(x)
         if not isinstance(v,(float,int)) or not math.isfinite(v) or v<=0:

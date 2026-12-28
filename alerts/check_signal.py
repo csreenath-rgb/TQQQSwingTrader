@@ -262,10 +262,12 @@ def load_strategies():
             params = it.get("params", it)
             if it.get("alert") is False: continue
             if params.get("enginePct") is not None:
-                out.append({"name": it.get("name", "Strategy"), "params": params})
+                out.append({"id":it.get("id"),"name": it.get("name", "Strategy"), "params": params})
         if out:
             print(f"[config] using {len(out)} strategy(ies) from the Worker")
             return out
+    if wc.get("activeStrategy"):
+        return [wc["activeStrategy"]]
     path = os.environ.get("STRATEGIES_FILE") or os.path.join(HERE, "strategies.json")
     if os.path.exists(path):
         try:
@@ -276,7 +278,7 @@ def load_strategies():
                 params = it.get("params", it)
                 if it.get("alert") is False: continue
                 if params.get("enginePct") is not None:
-                    out.append({"name": it.get("name", "Strategy"), "params": params})
+                    out.append({"id":it.get("id"),"name": it.get("name", "Strategy"), "params": params})
             if out: return out
             print("[strategies] file had no usable strategies — using default")
         except Exception as e:
@@ -292,6 +294,10 @@ def fetch_data(data_file):
         return dates, d["tqqq"], d["vix"], d["tqqq_high"], d["tqqq_low"], d["tqqq_close"]
     T = yahoo("TQQQ", ohlc=True); V = yahoo("^VIX")
     dates = sorted(x for x in T["adj"] if x in V["adj"] and x in T["high"])
+    sys.path.insert(0,os.path.dirname(HERE))
+    from scripts.market_sessions import completed_sessions, require_sessions
+    start=(dt.datetime.now(dt.timezone.utc).date()-dt.timedelta(days=420)).isoformat()
+    require_sessions([x for x in dates if x>=start],completed_sessions(start))
     return (dates, [T["adj"][x] for x in dates], [V["adj"][x] for x in dates],
             [T["high"][x] for x in dates], [T["low"][x] for x in dates], [T["close"][x] for x in dates])
 
@@ -330,11 +336,30 @@ def main():
         deliver_manual("[Strategy] Alert settings changed", cbody)
     state["alertConfigSig"] = sig
     print(f"Evaluating {len(strategies)} strategy(ies): " + ", ".join(s["name"] for s in strategies))
+    failures=[]
     for s in strategies:
         name = s["name"]; p = dict(s["params"]); alab = p.get("anchorKey","jepq").upper()
-        asof, tw, bd = evaluate(p, dates, tq, vx, hi, lo, cl, at_index)
+        duplicate=sum(x["name"]==name for x in strategies)>1
+        key="id:"+s["id"] if s.get("id") else "name:"+name
+        try:
+            if duplicate and not s.get("id"):
+                raise ValueError("ambiguous name without ID")
+            if not 5<=p["smaWindow"]<=250 or not 5<=p["volWindow"]<=120 or not 2<=p["rsiWindow"]<=50:
+                raise ValueError("unsupported signal window")
+            asof, tw, bd = evaluate(p, dates, tq, vx, hi, lo, cl, at_index)
+        except (KeyError,IndexError,TypeError,ValueError,ArithmeticError) as exc:
+            failures.append(f"{name} - {exc}")
+            continue
+        prior=sstate.get(key)
+        if not duplicate:
+            for alias in ("name:"+name,name):
+                if alias!=key and not alias.startswith("id:"):
+                    prior=prior or sstate.get(alias)
+                    sstate.pop(alias,None)
+        else:
+            name+=f" [{s['id']}]"
         tgt = {k: round(tw[k],4) for k in ("tqqq","sqqq","jepq","tlt")}
-        prev = sstate.get(name, {}); pw_ = prev.get("target", {})
+        prev = prior or {}; pw_ = prev.get("target", {})
         drift = sum(abs(tgt[k]-pw_.get(k,0)) for k in tgt)
         thr = (float(p.get("rebalanceBand", 5)) / 100) if p.get("rebalance") == "signal" else 0.005
         changed = drift > thr + 1e-10
@@ -359,9 +384,15 @@ def main():
             else: deliver_manual(subject,body)
         else:
             print("   no change — no alert sent")
-        sstate[name] = {"asof": asof, "state": head, "score": round(tw["h"],4), "target": tgt,
+        sstate[key] = {"asof": asof, "state": head, "score": round(tw["h"],4), "target": tgt,
                         "breakdown": bd, "updated": dt.datetime.utcnow().isoformat()+"Z"}
     if not dry and not data_file:
         json.dump(state, open(STATE,"w"), indent=2); print("state.json updated")
+
+    if failures:
+        print("Incomplete alert coverage", failures)
+        if not dry and not data_file:
+            deliver_manual("[Strategy] Incomplete alert coverage", "\n".join(failures))
+            raise SystemExit(1)
 
 if __name__=="__main__": main()

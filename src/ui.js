@@ -354,6 +354,7 @@
       mQpre: E.metrics(qqqBH, bt.dates, E.seriesReturns(qqqBH), p),
       mT: E.metrics(tqqqDisp, bt.dates, benchRet, p),
       mTpre: E.metrics(tqqqBH, bt.dates, E.seriesReturns(qqqBH), p),
+      qShort:E.benchmarkShortShare(qqqBH,bt.dates), tShort:E.benchmarkShortShare(tqqqBH,bt.dates),
       qFinalPre: qqqBH[qqqBH.length - 1], tFinalPre: tqqqBH[tqqqBH.length - 1]
     };
   }
@@ -371,7 +372,7 @@
       if(cur.error) throw Error(cur.error);
       const versionRuns = versions.map(v => {
         const run=buildRun({...DEFAULTS,...v.params,startDate:p.startDate,endDate:p.endDate,initialCapital:p.initialCapital,
-          accountType:p.accountType,stRate:p.stRate,ltRate:p.ltRate,incomeRate:p.incomeRate});
+          riskFreePct:p.riskFreePct,accountType:p.accountType,stRate:p.stRate,ltRate:p.ltRate,incomeRate:p.incomeRate});
         if(compare.ver[v.id]!==false && (run.error||run.bt.dates[0]!==cur.bt.dates[0])) throw Error(v.name+" requires more shared history");
         return {v,run};
       });
@@ -521,8 +522,8 @@
     const taxable = cur.taxable;
     const cols = [{ name: "Strategy", m: cur.m, mPre: cur.mPre, st: cur.bt.stats, tax: cur.bt.tax, strat: true }];
     versionRuns.forEach(vr => { if (compare.ver[vr.v.id] !== false) cols.push({ name: vr.v.name, m: vr.run.m, mPre: vr.run.mPre, st: vr.run.bt.stats, tax: vr.run.bt.tax, strat: true, color: vr.v.color }); });
-    if (compare.qqq) cols.push({ name: "QQQ", m: cur.mQ, mPre: cur.mQpre, benchTax: cur.qFinalPre - cur.mQ.finalValue });
-    if (compare.tqqq) cols.push({ name: "TQQQ", m: cur.mT, mPre: cur.mTpre, benchTax: cur.tFinalPre - cur.mT.finalValue });
+    if (compare.qqq) cols.push({ name: "QQQ", m: cur.mQ, mPre: cur.mQpre, benchShort:cur.qShort, benchTax: cur.qFinalPre - cur.mQ.finalValue });
+    if (compare.tqqq) cols.push({ name: "TQQQ", m: cur.mT, mPre: cur.mTpre, benchShort:cur.tShort, benchTax: cur.tFinalPre - cur.mT.finalValue });
     let head = `<thead><tr><th>Metric</th>${cols.map(c => `<th>${c.color ? `<span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:${c.color};margin-right:4px"></span>` : ""}${c.name}</th>`).join("")}</tr></thead>`;
     let body = "<tbody>";
     for (const [key, label, kind, dir] of METRICS) {
@@ -542,10 +543,11 @@
     if (taxable) {
       exRow("Pretax CAGR", c => `<td>${pct(c.mPre.cagr)}</td>`, "before taxes");
       exRow("Total taxes paid", c => `<td>${c.strat ? moneyShort(c.tax.total) : (c.benchTax != null ? moneyShort(c.benchTax) : "&mdash;")}</td>`);
-      exRow("% gains short-term", c => `<td>${c.strat ? pct(c.tax.pctShortTerm) : "~0%"}</td>`, "leveraged-ETF tax penalty");
+      exRow("% gains short-term", c => `<td>${c.strat ? pct(c.tax.pctShortTerm) : c.benchShort == null ? "&mdash;" : pct(c.benchShort)}</td>`, "leveraged-ETF tax penalty");
     }
     exRow("Avg SQQQ / TLT hedge", c => `<td>${c.st ? (c.st.avgSqqq * 100).toFixed(1) + "% / " + (c.st.avgTlt * 100).toFixed(1) + "%" : "&mdash;"}</td>`, "strategy only");
     exRow("% time hedged", c => `<td>${c.st ? (c.st.pctHedged * 100).toFixed(0) + "%" : "&mdash;"}</td>`);
+    exRow("Evaluations", c => `<td>${c.st ? c.st.evaluations : "&mdash;"}</td>`);
     exRow("Rebalances / cost", c => `<td>${c.st ? c.st.rebalCount + " / " + moneyShort(c.st.costSum) : "&mdash;"}</td>`);
     body += "</tbody>";
     $("cmpTable").innerHTML = head + body;
@@ -605,11 +607,11 @@
       versions = versions.filter(v => v.id !== b.dataset.del);
       delete compare.ver[b.dataset.del];
       if (editingVersionId === b.dataset.del) { editingVersionId = null; $("btnUpdate").style.display = "none"; }
-      persist(); backup?.change(); run(); checkAlignment?.(); checkAlignment?.(); checkAlignment?.(); checkAlignment?.();
+      versionsChanged();
     });
     renderDashDefault();
     const pas = $("paperActiveSel");
-    if (pas) { const k = pas.value; pas.innerHTML = cfgVerOptions(); if ([...pas.options].some(o => o.value === k)) pas.value = k; }
+    if (pas) renderPaperActiveSel();
     renderAlertStratList();
   }
   function loadVersion(id) {
@@ -619,6 +621,13 @@
     $("btnUpdate").style.display = ""; $("btnUpdate").textContent = "Update “" + v.name + "”";
     setNL(`Loaded "${v.name}" into the controls — edit and click "Update" to save changes, or "Save as new".`);
   }
+  let alignmentTimer;
+  function refreshAlignment(){
+    checkAlignment?.preview();
+    clearTimeout(alignmentTimer);
+    alignmentTimer=setTimeout(()=>checkAlignment?.(),200);
+  }
+  function versionsChanged(){ persist(); backup?.change(); run(); refreshAlignment(); }
   function saveVersion() {
     const n = versions.length + 1;
     const name = prompt("Name this version:", "v" + n) || ("v" + n);
@@ -626,11 +635,11 @@
     versions.push({ id, name, color: PALETTE[(versions.length + 1) % PALETTE.length], params: readParams() });
     compare.ver[id] = true; editingVersionId = id;
     $("btnUpdate").style.display = ""; $("btnUpdate").textContent = "Update “" + name + "”";
-    persist(); backup?.change(); run();
+    versionsChanged();
   }
   function updateVersion() {
     const v = versions.find(x => x.id === editingVersionId); if (!v) return;
-    v.params = readParams(); persist(); backup?.change(); run(); setNL(`Updated "${v.name}".`);
+    v.params = readParams(); versionsChanged(); setNL(`Updated "${v.name}".`);
   }
 
   function persist() {
@@ -676,7 +685,7 @@
       let incoming = obj.versions || (Array.isArray(obj) ? obj : (obj.params ? [obj] : (obj.enginePct != null ? [{ name: f.name.replace(/\.[^.]+$/, ""), params: obj }] : [])));
       let n = 0;
       incoming.forEach(v => { if (v && v.params) { const id = "v" + Date.now() + "_" + (n++); versions.push({ id, name: v.name || ("import" + n), color: v.color || PALETTE[versions.length % PALETTE.length], params: { ...DEFAULTS, ...v.params } }); compare.ver[id] = true; } });
-      if (n) { persist(); backup?.change(); run(); setNL("Imported " + n + " version(s)."); } else setNL("No strategy versions found in that file.", true);
+      if (n) { versionsChanged(); setNL("Imported " + n + " version(s)."); } else setNL("No strategy versions found in that file.", true);
     };
     rd.readAsText(f); ev.target.value = "";
   }
@@ -744,7 +753,7 @@
     const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "strategy_config.json"; a.click();
     setNL('Exported "' + nm + '" as strategy_config.json — commit it as alerts/strategy_config.json. It becomes the default the alerts & paper rebalance fall back to, and its name now shows in the alerts.');
   }
-  function cfgVerOptions() { return ['<option value="__current">Current (live controls)</option>'].concat(versions.map(v => `<option value="${v.id}">${v.name}</option>`)).join(""); }
+  function cfgVerOptions() { return ['<option value="__current">Current controls (preview until published)</option>'].concat(versions.map(v => `<option value="${v.id}">${v.name}</option>`)).join(""); }
   function renderDashDefault() {
     const sel = $("cfgVerSel"); if (!sel) return;
     let keep = sel.value; if (!keep) { try { keep = localStorage.getItem("lrs_default_version") || "__current"; } catch (e) { keep = "__current"; } }
@@ -782,7 +791,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     const sel = alertSel();
     const chosen = versions.filter(v => sel[v.id] !== false);
     if (!chosen.length) { setNL("Tick at least one saved version to monitor.", true); return; }
-    const arr = chosen.map(v => ({ name: v.name, alert: true, params: { ...DEFAULTS, ...v.params } }));
+    const arr = chosen.map(v => ({ id:v.id, name: v.name, alert: true, params: { ...DEFAULTS, ...v.params } }));
     const blob = new Blob([JSON.stringify(arr, null, 2)], { type: "application/json" });
     const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "strategies.json"; a.click();
     setNL("Exported strategies.json with " + arr.length + " strategy(ies): " + arr.map(s => s.name).join(", ") + ". Commit it as alerts/strategies.json — each gets its own name-tagged alert.");
@@ -790,7 +799,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   async function pushAlertStrategies() {
     const st = $("alertCfgStatus");
     const sel = alertSel();
-    const chosen = versions.filter(v => sel[v.id] !== false).map(v => ({ name: v.name, alert: true, params: { ...DEFAULTS, ...v.params } }));
+    const chosen = versions.filter(v => sel[v.id] !== false).map(v => ({ id:v.id, name: v.name, alert: true, params: { ...DEFAULTS, ...v.params } }));
     if (!paperCfg.url) { if (st) { st.innerHTML = "Selected on this device. Connect your Worker in the Paper section to auto-apply (or use Export below)."; st.style.color = "var(--amber)"; } return; }
     if (st) { st.innerHTML = "Saving to Worker&hellip;"; st.style.color = "var(--muted)"; }
     try { await paperFetch("/config", { method: "POST", body: JSON.stringify({ alertStrategies: chosen }) }); if (st) { st.innerHTML = "Saved " + chosen.length + " strategy(ies) to your Worker — alerts use these automatically."; st.style.color = "var(--green)"; } }
@@ -820,7 +829,8 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     const differs=b=>!b||b.name!==workerActive.name||Object.keys(workerActive.params).some(k=>!["startDate","endDate"].includes(k)&&JSON.stringify(b.params[k])!==JSON.stringify(workerActive.params[k]));
     if(differs(a))return "Local selection differs from the Worker. Review before submitting.";
     const remote=backup?.remote?.();
-    const saved=a.id?a:versions.find(x=>x.name===a.name);
+    const saved=a.id?versions.find(x=>x.id===a.id):versions.find(x=>x.name===a.name);
+    if(a.id&&!saved)return "Worker version missing locally.";
     if(saved&&differs(saved))return "Local saved version differs from Worker.";
     if(saved&&remote&&differs(remote.find(x=>x.id===saved.id)))return "GitHub version missing or different from Worker.";
     return "";
@@ -839,7 +849,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   async function pushActiveStrategy() {
     const a = localSelection(); if(!a)return;
     if (!paperCfg.url) { setPaperStatus("Active strategy set locally: " + a.name + ". Connect the Worker to auto-apply to scheduled rebalancing.", false); return; }
-    try { await paperFetch("/config", { method: "POST", body: JSON.stringify({ activeStrategy: { name: a.name, params: a.params } }) }); setPaperStatus("Active strategy saved to Worker: " + a.name + " — used by the manual button and the scheduled rebalance."); }
+    try { await paperFetch("/config", { method: "POST", body: JSON.stringify({ activeStrategy: { id:a.id, name: a.name, params: a.params } }) }); setPaperStatus("Active strategy saved to Worker: " + a.name + " — used by the manual button and the scheduled rebalance."); }
     catch (e) { setPaperStatus("Set locally; couldn't reach Worker: " + e.message, true); }
   }
   let checkAlignment, refreshDelivery;
@@ -924,6 +934,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     host.innerHTML = "<div class='callout" + (res.some(x => !x.ok) ? " warn" : "") + "' style='margin-top:10px'><b>Order results</b>" + (r.canceled ? " &middot; cancelled " + r.canceled + " stale order(s) first" : "") +
       "<div class='scroll-x' style='margin-top:6px'><table class='cmp'><thead><tr><th style='text-align:left'>Symbol</th><th style='text-align:left'>Side</th><th>Amount</th><th>Status</th><th style='text-align:left'>Detail</th></tr></thead><tbody>" + rows + "</tbody></table></div></div>";
   }
+  let lastHistory;
   async function paperHistory() {
     const host = $("paperHistory"); if (!host) return;
     const btn = $("btnPaperHistory");
@@ -932,7 +943,8 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     host.innerHTML = "<div class='nl-status'>Loading trade history&hellip;</div>";
     try {
       const d = await paperFetch("/orders");
-      const rows = (d.orders || []).map(z => {
+      if(!Array.isArray(d.orders))throw Error("Invalid order history");
+      const rows = d.orders.map(z => {
         const amt = z.notional != null ? money(z.notional) : (z.qty ? (z.qty + " sh") : "");
         const px = z.price ? (" @ $" + (+z.price).toFixed(2)) : "";
         const when = String(z.filled || z.submitted || "").slice(0, 16).replace("T", " ");
@@ -940,7 +952,11 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
         return "<tr><td style='text-align:left'>" + when + "</td><td style='text-align:left'>" + (z.symbol || "") + "</td><td style='text-align:left;color:" + col + "'>" + (z.side || "") + "</td><td>" + amt + px + "</td><td style='text-align:left'>" + (z.status || "") + "</td></tr>";
       }).join("");
       host.innerHTML = rows ? "<div class='scroll-x' style='margin-top:10px'><table class='cmp'><thead><tr><th style='text-align:left'>When (UTC)</th><th style='text-align:left'>Symbol</th><th style='text-align:left'>Side</th><th>Amount</th><th style='text-align:left'>Status</th></tr></thead><tbody>" + rows + "</tbody></table></div>" : "<div class='legend-note' style='margin-top:8px'>No orders yet.</div>";
-    } catch (e) { host.innerHTML = "<div class='nl-status' style='color:var(--red)'>Couldn't load history: " + e.message + "</div>"; }
+      lastHistory={url:paperCfg.url,html:host.innerHTML,time:new Date().toLocaleString()};
+    } catch {
+      host.textContent="Trade history unavailable.";
+      if(lastHistory?.url===paperCfg.url)host.innerHTML+=" Last verified "+lastHistory.time+lastHistory.html;
+    }
   }
   // Price-only copies of the return series (for an account that isn't credited dividends): from each ex-date
   // onward the series is scaled by (1 - dividend / prior close). Signals keep using the adjusted series.
@@ -984,7 +1000,9 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
       // Dividends: if Alpaca paper credited none of the distributions paid while the account existed, the benchmark
       // and simulated lines use price-only returns (what this account can actually earn). Signals are unaffected.
       let PXD = null, divLine = "";
-      if (div && Array.isArray(div.distributions) && Array.isArray(div.credited)) {
+      const comparable=div && !div.error && Array.isArray(div.distributions) && Array.isArray(div.credited)
+        && div.distributions.every(x=>!x.error && Number.isFinite(x.factor) && x.factor>0);
+      if (comparable) {
         // Alpaca paper credits SOME distributions (e.g. later JEPQ payments) and not others, so match each one:
         // credited = a credit for the same symbol dated from the ex-date to 21 days after it (the pay date).
         const plus = (dd, n) => new Date(Date.parse(dd + "T12:00:00Z") + n * 864e5).toISOString().slice(0, 10);
@@ -994,10 +1012,10 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
         const miss = dist.filter(x => !isCredited(x)), pending = miss.filter(x => plus(x.exDate, 21) >= today);
         const sum = arr => { const m = {}; arr.forEach(x => m[x.symbol] = (m[x.symbol] || 0) + 1); return Object.keys(m).map(s => s + " ×" + m[s]).join(", "); };
         if (miss.length && workerActive) PXD = priceOnly(miss, paperActiveParams().params.anchorKey);
-        divLine = "Dividends since " + div.since + ": Alpaca credited " + (dist.length - miss.length) + " of " + dist.length + " distributions (" + money(div.credited.reduce((s, x) => s + (x.amount || 0), 0)) + ")" +
+        divLine = (pending.length ? 'Provisional comparison while dividends are pending. ' : '') + "Dividends since " + div.since + ": Alpaca credited " + (dist.length - miss.length) + " of " + dist.length + " distributions (" + money(div.credited.reduce((s, x) => s + (x.amount || 0), 0)) + ")" +
           (miss.length ? "; <b>not credited</b>: " + sum(miss) + (pending.length ? " (" + pending.length + " recent — may still be paid)" : "") + ", so the simulated and buy-and-hold lines use price-only returns for those." : "; lines use total return.");
-      } else if (div && div.error) divLine = "Dividend check unavailable (" + div.error + ") — deploy the updated Worker (npx wrangler deploy).";
-      if (start && workerActive && idx[start] != null) {
+      } else divLine = "Dividend verification unavailable. Comparisons suspended.";
+      if (comparable && start && workerActive && idx[start] != null) {
         const head = [start+" through "+end+" · actual " + pct(lastA / eq[i0] - 1)];
         for (const [sym, label, color] of [["tqqq", "TQQQ buy & hold", "#94a3b8"], ["qqq", "QQQ buy & hold", "#64748b"]]) {
           const S = (PXD && PXD[sym + "_px"]) || D[sym], base = S[idx[start]];
@@ -1063,7 +1081,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     $("paperUrl").value = paperCfg.url || ""; $("paperToken").value = paperCfg.token || "";
     const pas = $("paperActiveSel");
     if (pas) { renderPaperActiveSel(); pas.onchange = () => { paperCfg.activeId = pas.value; savePaperCfg(); if (pas.value !== "__worker") pushActiveStrategy(); else setPaperStatus("Following the Worker's active strategy: " + (workerActive ? workerActive.name : "—")); }; }
-    $("btnPaperConnect").onclick = () => { revision=null; workerActive=null; snapshot=null; paperCfg.url = $("paperUrl").value.trim(); paperCfg.token = $("paperToken").value.trim(); savePaperCfg(); checkAlignment().then(()=>paperConnect()); backup?.retry(); };
+    $("btnPaperConnect").onclick = () => { lastHistory=null; revision=null; workerActive=null; snapshot=null; paperCfg.url = $("paperUrl").value.trim(); paperCfg.token = $("paperToken").value.trim(); savePaperCfg(); checkAlignment().then(()=>paperConnect()); backup?.retry(); };
     $("btnPaperExec").onclick = paperExecute;
     $("btnPaperHistory").onclick = paperHistory;
     $("btnPaperDry").onclick = paperDryRun;
@@ -1091,7 +1109,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
       line("div",item.side.toUpperCase()+" "+item.symbol+" · "+item.status.replaceAll("_"," ")+(item.filled?" · "+item.filled+" shares filled":""));
     }
     if(job.error)line("div",job.error);
-    line("div","Last check "+new Date(job.updated).toLocaleString()+(job.active?" · Automatic recovery on existing Worker ticks (every 5 min from 16:00 to 20:55 UTC on weekdays)":""));
+    line("div","Last check "+new Date(job.updated).toLocaleString()+(job.monitoring&&!job.active?" · Monitoring accepted orders only. New submissions frozen.":job.active?" · Automatic recovery on existing Worker ticks (every 5 min from 16:00 to 20:55 UTC on weekdays)":""));
   }
   window.setInterval(()=>{
     if(!document.hidden&&paperCfg.url&&(paperCfg.token||ownerSession()))paperRuns();
@@ -1132,7 +1150,12 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     const pas = $("paperActiveSel"); if (!pas) return;
     const w = workerActive ? `<option value="__worker">Worker's active: ${workerActive.name}</option>` : "";
     pas.innerHTML = w + cfgVerOptions();
-    pas.value = paperCfg.activeId || (workerActive ? "__worker" : "__current");
+    const id=paperCfg.activeId || (workerActive ? "__worker" : "__current");
+    if(![...pas.options].some(o=>o.value===id)){
+      const missing=new Option("Selection unavailable",id);
+      missing.disabled=true; pas.add(missing);
+    }
+    pas.value=id;
   }
   // On load: read the Worker's active strategy; open the dashboard on it (unless a "Default on open" was chosen
   // in this browser), then connect the paper panel so the actual-vs-simulated overlay is visible immediately.
@@ -1187,7 +1210,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
         editingVersionId = null;
         $("btnUpdate").style.display = "none";
         compare.ver = {};
-        persist(); run();
+        persist(); run(); refreshAlignment();
       }
     }, freshBrowser);
     ownerPanel = StrategyBackup.ownerPanel({

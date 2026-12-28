@@ -4,6 +4,7 @@ import {params} from "../backup/schema";
 
 type Env={OWNER:D1Database;CONFIG:KVNamespace};
 const strategy=z.object({
+  id:z.string().regex(/^v[0-9]+(_[0-9]+)?$/).optional(),
   name:z.string().min(1).max(160).regex(/^[^<>\x00-\x1f]+$/),
   alert:z.boolean().optional(),
   params:params.extend({
@@ -20,21 +21,47 @@ const base=z.object({executionRevision:z.number().int().nonnegative().optional()
 const change=z.object({revision:z.number().int().nonnegative(),activeStrategy:strategy.optional(),
   alertStrategies:z.array(strategy).optional()}).strict();
 
-export async function readConfig(env:Env) {
+// A malformed legacy alert must not suppress healthy siblings. Execution and
+// configuration writes still use strict validation of the complete document.
+export async function readConfig(env:Env, alertErrors?:string[]) {
+  function parse(raw:string){
+    const value:unknown=JSON.parse(raw);
+    if(!alertErrors)return base.parse(value);
+    const input=base.extend({alertStrategies:z.array(z.unknown()).optional()}).parse(value);
+    const alertStrategies=input.alertStrategies?.flatMap((item,index)=>{
+      const parsed=strategy.safeParse(item);
+      if(parsed.success)return [parsed.data];
+      alertErrors.push("Invalid alert configuration at position "+(index+1));
+      return [];
+    });
+    return base.parse({...input,alertStrategies});
+  }
   const read=()=>env.OWNER.prepare("SELECT body,revision FROM paper_config WHERE id=1").first<{body:string;revision:number}>();
   let row=await read();
   if(!row){
     const raw=await env.CONFIG.get("config");
     if(!raw) throw Error("Worker configuration unavailable");
-    base.parse(JSON.parse(raw));
+    parse(raw);
     await env.OWNER.prepare("INSERT OR IGNORE INTO paper_config(id,revision,body) VALUES(1,1,?)").bind(raw).run();
     row=await read();
   }
   if(!row) throw Error("Configuration initialization failed");
-  return {...base.parse(JSON.parse(row.body)),revision:row.revision};
+  return {...parse(row.body),revision:row.revision};
 }
 export async function updateConfig(env:Env,input:unknown){
   const patch=change.parse(input);
+  const seen=new Set<string>();
+  for(const entry of patch.alertStrategies??[]){
+    const key=entry.id?"id:"+entry.id:"name:"+entry.name;
+    if(seen.has(key))throw Error("Duplicate alert identity. Select distinct saved versions.");
+    seen.add(key);
+  }
+  for(const item of [...(patch.alertStrategies??[]),...(patch.activeStrategy?[patch.activeStrategy]:[])]){
+    const p=item.params;
+    for(const [value,min,max] of [[p.smaWindow,5,250],[p.volWindow,5,120],[p.rsiWindow,2,50],[p.adxWindow,5,50],[p.erWindow,3,40]]){
+      if(!Number.isInteger(value)||value<min||value>max)throw Error("Unsupported indicator window for "+item.name);
+    }
+  }
   const {revision,...cfg}=await readConfig(env);
   if(patch.revision!==revision) return null;
   cfg.executionRevision??=revision;

@@ -25,6 +25,7 @@ jobs:
         with: { node-version: "20" }
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
+      - run: python -m pip install exchange-calendars==4.13.4
       - name: Fetch latest bars and update data
         run: python scripts/update_data.py
       - name: Rebuild dashboard

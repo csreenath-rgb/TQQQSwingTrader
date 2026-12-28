@@ -175,7 +175,7 @@
     const bps = p.tradingCostBps / 10000;
 
     const dates = [], equity = [], wHist = [], hHist = [], rebalEvents = [];
-    let rebalCount = 0, turnoverSum = 0, costSum = 0;
+    let evaluations = 0, rebalCount = 0, turnoverSum = 0, costSum = 0;
     let sqqqExpSum = 0, tltExpSum = 0, hedgedDays = 0, vetoDays = 0, safetyDays = 0, whipDays = 0;
 
     const ASSETS = ["tqqq", "sqqq", "jepq", "tlt"];
@@ -210,6 +210,7 @@
     function rebalanceTo(t, di) {
       const cw = { tqqq: hold.tqqq / V, sqqq: hold.sqqq / V, jepq: hold.jepq / V, tlt: hold.tlt / V };
       const turnover = Math.abs(t.tqqq - cw.tqqq) + Math.abs(t.sqqq - cw.sqqq) + Math.abs(t.jepq - cw.jepq) + Math.abs(t.tlt - cw.tlt);
+      if (turnover <= 1e-10) return;
       const cost = V * turnover * bps; V -= cost; turnoverSum += turnover; costSum += cost; rebalCount++;
       for (const a of ASSETS) { const target = V * t[a]; const d = target - hold[a]; if (d > 0) buyAsset(a, d); else if (d < 0) sellAsset(a, -d); }
       tw = t; rebalEvents.push({ date: data.dates[di], ...t }); hHist.push({ date: data.dates[di], h: t.h });
@@ -220,6 +221,7 @@
         (p.rebalance === "monthly" && monthOf(data.dates[i]) !== monthOf(data.dates[i - 1]));
       const signalMode = (p.rebalance === "signal");
       if (!periodic && !signalMode) return;
+      evaluations++;
       const t = targetWeights(Math.max(0, sigIdx), ind, data, p);
       const cw = { tqqq: hold.tqqq / V, sqqq: hold.sqqq / V, jepq: hold.jepq / V, tlt: hold.tlt / V };
       const drift = sleeveDrift(cw,t);
@@ -271,7 +273,7 @@
       const incTax = Math.max(0, yrInc) * incRate;
       const tax = taxOn ? (stTax + ltTax + incTax) : 0;
       yearTax[y] = (yearTax[y] || 0) + tax; yearEndV[y] = V;
-      totTax += tax; totST += Math.max(0, yrST); totLT += Math.max(0, yrLT); totInc += Math.max(0, yrInc);
+      totST += Math.max(0, yrST); totLT += Math.max(0, yrLT); totInc += Math.max(0, yrInc);
       yrST = 0; yrLT = 0; yrInc = 0;
     }
 
@@ -296,7 +298,11 @@
     for (let k = 1; k < equity.length; k++) {
       vat *= equity[k] / equity[k - 1];
       const y = yearOf(dates[k]); const yn = (k + 1 < dates.length) ? yearOf(dates[k + 1]) : null;
-      if ((yn !== null && yn !== y) || k === equity.length - 1) vat *= (1 - (effRate[y] || 0));
+      if ((yn !== null && yn !== y) || k === equity.length - 1) {
+        const paid = vat * (effRate[y] || 0);
+        totTax += paid;
+        vat -= paid;
+      }
       equityAT.push(vat);
     }
 
@@ -305,7 +311,7 @@
       dates, equity, equityAT, wHist, hHist, rebalEvents, ind, i0, i1, anchorFallbackDays, anchorKey: p.anchorKey || "jepq",
       tax: { on: taxOn, total: totTax, stGains: totST, ltGains: totLT, income: totInc,
              afterTaxFinal: equityAT[equityAT.length - 1], pctShortTerm: (totST + totLT) > 0 ? totST / (totST + totLT) : 0 },
-      stats: { rebalCount, turnoverSum, costSum, avgSqqq: sqqqExpSum / days, avgTlt: tltExpSum / days,
+      stats: { evaluations, rebalCount, turnoverSum, costSum, avgSqqq: sqqqExpSum / days, avgTlt: tltExpSum / days,
                pctHedged: hedgedDays / days, vetoDays, safetyDays, whipDays }
     };
   }
@@ -321,15 +327,19 @@
   }
   // after-tax buy&hold: value if liquidated at each point. Single lot bought at the start
   // (cost basis = eq[0]); gain-to-date taxed short-term while held < 1yr, long-term after.
+  function benchmarkLong(start, end) { return Date.parse(end) - Date.parse(start) >= 365.25 * 864e5; }
+  function benchmarkShortShare(eq, dates) {
+    return eq.at(-1) > eq[0] ? (benchmarkLong(dates[0], dates.at(-1)) ? 0 : 1) : null;
+  }
   function buyHoldAfterTax(eq, dates, p) {
     if (p.accountType !== "taxable") return eq.slice();
     const ltRate = (p.ltRate != null ? p.ltRate : 15) / 100;
     const stRate = (p.stRate != null ? p.stRate : 35) / 100;
-    const basis = eq[0], t0 = new Date(dates[0]).getTime(), YEAR = 365.25 * 864e5;
+    const basis = eq[0];
     const out = new Array(eq.length);
     for (let i = 0; i < eq.length; i++) {
       const gain = eq[i] - basis;
-      const rate = (new Date(dates[i]).getTime() - t0) >= YEAR ? ltRate : stRate;
+      const rate = benchmarkLong(dates[0], dates[i]) ? ltRate : stRate;
       out[i] = gain > 0 ? eq[i] - gain * rate : eq[i];
     }
     return out;
@@ -397,8 +407,8 @@
     const sharpe = std(r) === 0 ? 0 : (mR - rfDaily) / std(r) * Math.sqrt(252);
     const downs = Math.sqrt(mean(r.map(x => { const d = Math.min(x - rfDaily, 0); return d * d; })));
     const sortino = downs === 0 ? 0 : (mR - rfDaily) / downs * Math.sqrt(252);
-    let peak = equity[0], maxDD = 0, worstEnd = 0;
-    for (let i = 0; i < n; i++) { if (equity[i] > peak) peak = equity[i]; const dd = equity[i] / peak - 1; if (dd < maxDD) { maxDD = dd; worstEnd = i; } }
+    let peak = equity[0], maxDD = 0, worstEnd = -1, worstPeak = 0;
+    for (let i = 0; i < n; i++) { if (equity[i] > peak) peak = equity[i]; const dd = equity[i] / peak - 1; if (dd < maxDD) { maxDD = dd; worstEnd = i; worstPeak = peak; } }
     const calmar = maxDD === 0 ? 0 : cagr / Math.abs(maxDD);
     const sorted = r.slice().sort((a, b) => a - b);
     const var95 = percentile(sorted, 0.05);
@@ -429,7 +439,8 @@
       finalValue: equity[n - 1], totalReturn, cagr, volA, sharpe, sortino, maxDD, calmar,
       var95, cvar95, posDays, beta, alpha, corr, upCap, dnCap,
       bestDay: Math.max(...r), worstDay: Math.min(...r), bestYear: Math.max(...yearVals), worstYear: Math.min(...yearVals),
-      years, nDays: n, yearReturns: yrs, ddRecoveryDate: dates[worstEnd]
+      years, nDays: n, yearReturns: yrs, ddTroughDate: dates[worstEnd] ?? null,
+      ddRecoveryDate: worstEnd < 0 ? null : dates[equity.findIndex((v,i) => i > worstEnd && v >= worstPeak)] ?? null
     };
   }
 
@@ -441,7 +452,7 @@
   function seriesReturns(equity) { const r = []; for (let i = 1; i < equity.length; i++) r.push(equity[i] / equity[i - 1] - 1); return r; }
 
   const API = { warmup, weightDrift, sleeveDrift, exceedsBand, targetChange, mean, std, clip, percentile, dow, computeIndicators, computeADX, computeER,
-    lookupSqqqFrac, whipsawActive, targetWeights, anchorSeriesFor, runBacktest, buyHold, buyHoldAfterTax, fifoTax, metrics, drawdownSeries, seriesReturns };
+    lookupSqqqFrac, whipsawActive, targetWeights, anchorSeriesFor, runBacktest, buyHold, buyHoldAfterTax, benchmarkShortShare, fifoTax, metrics, drawdownSeries, seriesReturns };
   if (typeof module !== "undefined" && module.exports) module.exports = API;
   root.Engine = API;
 })(typeof window !== "undefined" ? window : globalThis);

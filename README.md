@@ -1,5 +1,14 @@
 # Leveraged Rotation Strategy — Backtest Dashboard & Live Alerts
 
+## Reliability update · 28 December 2026
+
+1. Refresh and signal checks verify completed trading sessions against exchange calendars. Recovery rechecks broker activity between submissions and continues monitoring outstanding tickets in review mode with submissions frozen.
+2. The dashboard retains the Worker selection, checks alignment after version changes and marks stale order history. Incomplete dividend evidence suspends comparison lines.
+3. Saved version IDs separate same-name alerts. Invalid alerts report partial coverage. Cloudflare D1 commits the checkpoint and outgoing events together before delivery. Apply the additive tables in `owner/schema.sql` before deploying the Worker.
+4. Comparisons share the risk-free rate. Reported taxes follow annual deductions from remaining capital. Benchmark gain classification follows holding time. Statistics distinguish evaluations from trades and troughs from recoveries.
+
+Install `exchange-calendars==4.13.4` for Python checks. Run `npm test`, `npm run test:backup`, `python -m unittest discover -s test -p "test_*.py"`, `node --test test/*.test.mjs` and `node test/owner.mjs`. Use mocked accounts for order and notification scenarios. Verify hosted charts with read-only requests and compare execution records before and after deployment.
+
 An interactive dashboard that **simulates, backtests, and tunes** a TQQQ/SQQQ leveraged
 "engine" + a **swappable income/anchor sleeve** (JEPQ/JEPI/QYLD/SCHD/BIL/ADX), with an
 optional **whipsaw filter** (ADX / Efficiency-Ratio → TLT), **after-tax** modeling, and

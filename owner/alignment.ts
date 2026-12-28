@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { params } from "../backup/schema";
 
-const strategy = z.object({ name: z.string().min(1), params, alert: z.boolean().optional() });
+const strategy = z.object({ id:z.string().optional(), name: z.string().min(1), params, alert: z.boolean().optional() });
 const config = z.object({
   activeStrategy: strategy.nullish(),
   alertStrategies: z.array(strategy).optional()
@@ -15,7 +15,7 @@ export function alignment(input: unknown) {
   const alerts = (parsed.data.alertStrategies || []).filter(item => item.alert !== false);
   // The scheduler follows the active paper strategy when no explicit alerts are enabled.
   if (!alerts.length) return { level: "ok", text: "Alerts follow the paper strategy by default · " + active.name };
-  const sameName = alerts.find(item => item.name === active.name);
+  const sameName = alerts.find(item => item.name === active.name && (!active.id || !item.id || item.id === active.id));
   const differences = sameName ? (Object.keys(active.params) as (keyof typeof active.params)[])
     .filter(k => JSON.stringify(active.params[k]) !== JSON.stringify(sameName.params[k])) : [];
   if (!sameName || differences.length || alerts.length !== 1) {
@@ -28,7 +28,12 @@ export function alignment(input: unknown) {
 
 export function monitor(read: () => Promise<unknown>, connected: () => boolean, local=()=>"") {
   const status = document.getElementById("alignmentStatus")!;
-  let generation = 0;
+  let generation = 0, cached:unknown;
+  function preview(){
+    if(!cached || !connected())return;
+    const report=alignment(cached), issue=local();
+    show(issue?'warning':report.level,report.text+(issue?' · '+issue:''));
+  }
   // Defer request construction until the preceding response supplies its revision.
   let queue: Promise<void> = Promise.resolve();
   function show(level: string, text: string) {
@@ -46,8 +51,8 @@ export function monitor(read: () => Promise<unknown>, connected: () => boolean, 
       queue = operation.then(() => undefined, () => undefined);
       const result = await operation;
       if (id === generation) {
-        const report = alignment(write ? z.object({cfg:z.unknown()}).parse(result).cfg : result);
-        const issue=local(); show(issue?'warning':report.level,report.text+(issue?' · '+issue:''));
+        cached=write ? z.object({cfg:z.unknown()}).parse(result).cfg : result;
+        preview();
       }
       return result;
     } catch (error) {
@@ -60,5 +65,5 @@ export function monitor(read: () => Promise<unknown>, connected: () => boolean, 
   document.addEventListener("visibilitychange", refresh);
   window.addEventListener("online", refresh);
   window.setInterval(refresh, 300000);
-  return check;
+  return Object.assign(check,{preview});
 }

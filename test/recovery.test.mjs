@@ -81,6 +81,42 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
       f.sell=()=>{Object.assign(f.orders[0],{status:"filled",filled_qty:10});f.qty={};f.cash=1050};
       return f;
     }
+    const split=[{symbol:"TQQQ",weight:.85},{symbol:"JEPQ",weight:.15}];
+    await t.test("fresh history blocks a second purchase after outside activity",async()=>{
+      const f=await fixture();f.qty={};f.cash=1000;
+      const broker=f.services.broker;
+      f.services.broker=async(...args)=>{
+        const answer=await broker(...args);
+        if(args[1]==="POST")f.foreign=true;
+        return answer;
+      };
+      const job=await start(f.services,meta,split,.1,false);
+      assert.equal(job.status,"review");assert.equal(f.orders.length,1);
+    });
+    await t.test("a settled purchase allows the remaining purchase once",async()=>{
+      const f=await fixture();f.qty={};f.cash=1000;
+      await start(f.services,meta,split,.1,false);
+      assert.equal(f.orders.length,1);
+      const o=f.orders[0];
+      Object.assign(o,{status:"filled",filled_qty:o.notional/100});
+      f.qty[o.symbol]=o.filled_qty; f.cash-=o.notional;
+      await f.tick();await f.tick();
+      assert.equal(f.orders.length,2);assert.notEqual(o.symbol,f.orders[1].symbol);
+    });
+    await t.test("review continues tracking a late sale without new purchases",async()=>{
+      const f=await fixture();f.qty.JEPQ=10;
+      const broker=f.services.broker;
+      f.services.broker=async(...args)=>{
+        if(args[1]==="POST"&&f.orders.length)f.status="rejected";
+        return broker(...args);
+      };
+      const job=await f.begin();
+      assert.equal(job.status,"review");assert.equal(job.monitoring,true);
+      f.sell();await f.tick();
+      const row=await db.prepare("SELECT active,body FROM recovery").first();
+      assert.equal(row.active,0);assert.equal(JSON.parse(row.body).results[0].status,"filled");
+      assert.equal(f.orders.length,2);
+    });
     await t.test("partial sale waits, simultaneous checks buy once, fresh cash and verified fills",async()=>{
       const f=await fixture();
       await start(f.services,meta,target,.1,true);

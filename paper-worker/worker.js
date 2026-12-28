@@ -1,3 +1,4 @@
+import { checkpoint, enqueue, queuedAlerts } from "../owner/alertQueue.ts";
 import { dispatch } from "../backup/worker.ts";
 import { owner, session } from "../owner/worker.ts";
 import { record, receipts } from "../owner/delivery.ts";
@@ -5,7 +6,7 @@ import { readConfig, updateConfig } from "../owner/config.ts";
 import { start, resume, tracking } from "../owner/recovery.ts";
 import { validTargets, reconcile } from "../owner/execution.ts";
 import { planRebalance } from "./rebalance.mjs";
-import { ENGINE_DEFAULTS, etDate, parseYahoo, buildSeries, seriesFromDataset, computeTarget, toTargets, cadenceDue, bandFor, closeWindow, isSameDay, patchToday } from "./signal.mjs";
+import { ENGINE_DEFAULTS, etDate, validateSessions, parseYahoo, buildSeries, seriesFromDataset, computeTarget, toTargets, cadenceDue, bandFor, closeWindow, isSameDay, patchToday } from "./signal.mjs";
 const cors = o => ({ "Access-Control-Allow-Origin": o, "Access-Control-Allow-Methods": "GET,POST,OPTIONS", "Access-Control-Allow-Headers": "content-type,x-access-token,x-dashboard-session", "Access-Control-Max-Age": "86400" });
 const json = (obj, status, o) => new Response(JSON.stringify(obj), { status: status || 200, headers: { "content-type": "application/json", ...cors(o) } });
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36";
@@ -27,7 +28,7 @@ const readAlerts = env => kvGet(env, "alerts", []);
 const writeAlerts = (env, a) => kvPut(env, "alerts", a.slice(0, 50));
 async function tradingDays(env, now) {
   const today = etDate(now.getTime());
-  const cal = await alpaca(env, "/v2/calendar?start=" + etDate(now.getTime() - 14 * 864e5) + "&end=" + today);
+  const cal = await alpaca(env, "/v2/calendar?start=" + etDate(now.getTime() - 500 * 864e5) + "&end=" + today);
   return { today, days: (Array.isArray(cal) ? cal : []).map(c => c.date) };
 }
 
@@ -70,8 +71,9 @@ async function yahooJSON(ticker) {
   }
   throw new Error("Yahoo unavailable for " + ticker + " (" + last + ")");
 }
-async function loadSeries(env, cutoff, expectedLast, strategies) {
+async function loadSeries(env, cutoff, expectedLast, strategies, calendar) {
   function ready(series,source){
+    validateSessions(series,calendar,expectedLast);
     for(const p of strategies)computeTarget(series,p);
     return {...series,source};
   }
@@ -149,7 +151,7 @@ export async function autoRebalance(env, opts = {}) {
     if (isSameDay(act.params)) return { ...entry, status: "same-day-strategy" };   // traded by closeRebalance instead
     const p = { ...ENGINE_DEFAULTS, ...act.params };
     entry.strategy = act.name || "Active";
-    const s = await loadSeries(env, today, prev,[p]);
+    const s = await loadSeries(env, today, prev,[p],days);
     entry.signalDate = s.dates[s.dates.length - 1]; entry.source = s.source;
     const tw = computeTarget(s, p);
     entry.h = Math.round(tw.h * 1000) / 1000; entry.flags = { safety: !!tw.safety, whipsaw: !!tw.whip, vetoed: !!tw.vetoed };
@@ -175,7 +177,7 @@ export async function autoRebalance(env, opts = {}) {
 // Only acts when the active strategy is set to "sameClose" (cheap exit otherwise, no API calls). Uses today's
 // live price as the provisional close (must be <= 20 min old), the same signal/cadence/band rules as the
 // backtest's same-day mode, and market orders that fill immediately. Fires on several ticks; trades once.
-async function loadSeriesIntraday(env, today, prev, nowMs) {
+async function loadSeriesIntraday(env, today, prev, nowMs, days) {
   const tj = await yahooJSON("TQQQ"), vj = await yahooJSON("^VIX");
   const T = patchToday(parseYahoo(tj), tj.chart.result[0].meta, today, prev);
   const V = patchToday(parseYahoo(vj), vj.chart.result[0].meta, today, prev);
@@ -183,6 +185,7 @@ async function loadSeriesIntraday(env, today, prev, nowMs) {
   const n = s.dates.length;
   if (n < 150 || s.dates[n - 1] !== today || s.dates[n - 2] !== prev) throw new Error("Intraday series incomplete (ends " + s.dates[n - 1] + ", expected " + prev + " then " + today + ")");
   if (s.lastVixFilled) throw new Error("No live VIX value for today — not trading on a stale VIX");
+  validateSessions(s,days,today);
   if (s.filled) console.log("[closeRebalance] repaired " + s.filled + " Yahoo bar(s) with missing fields");
   for (const [name,quote] of [["TQQQ",tj],["VIX",vj]]) {
     const stamp=Number(quote.chart.result[0].meta?.regularMarketTime)*1000;
@@ -215,7 +218,7 @@ export async function closeRebalance(env, opts = {}) {
     const prev = days.filter(d => d < today).pop();
     const p = { ...ENGINE_DEFAULTS, ...act.params };
     let s;
-    try { s = await loadSeriesIntraday(env, today, prev, now.getTime()); }
+    try { s = await loadSeriesIntraday(env, today, prev, now.getTime(),days); }
     catch (e) {
       if (!entry.dry) throw e;   // previews outside market hours fall back to the last completed close
       s = { ...buildSeries(parseYahoo(await yahooJSON("TQQQ")), parseYahoo(await yahooJSON("^VIX")), today + "~"), source: "last close (market not in session — the live run uses the price ~15 min before the close)" };
@@ -264,15 +267,15 @@ function cadenceText(p) {
   return "Rebalances at the first open of each week (signal from the prior week's last close).";
 }
 const hash = s => { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0; return h.toString(16); };
-async function alertStrategies(env) {
-  const cfg = await readConfig(env);
+async function alertStrategies(env,failures) {
+  const cfg = await readConfig(env,failures);
   let list = (cfg.alertStrategies || []).filter(it => it && it.alert !== false)
-    .map(it => ({ name: it.name || "Strategy", params: it.params || it })).filter(s => s.params && s.params.enginePct != null);
-  if (!list.length && cfg.activeStrategy && cfg.activeStrategy.params) list = [{ name: cfg.activeStrategy.name || "Active", params: cfg.activeStrategy.params }];
-  return { list, activeName: cfg.activeStrategy && cfg.activeStrategy.name };
+    .map(it => ({id:it.id,name:it.name||"Strategy",params:it.params||it})).filter(s => s.params && s.params.enginePct != null);
+  if (!failures.length && !list.length && cfg.activeStrategy && cfg.activeStrategy.params) list = [{ id:cfg.activeStrategy.id,name: cfg.activeStrategy.name || "Active", params: cfg.activeStrategy.params }];
+  return { list, activeId:cfg.activeStrategy?.id, activeName: cfg.activeStrategy && cfg.activeStrategy.name };
 }
 async function readAlertState(env) {
-  let st = await kvGet(env, "alertState", null);
+  let st=JSON.parse(await env.CONFIG.get("alertState")||"null");
   if (!st) {   // first run on the Worker: carry over the last state from the GitHub checker (no spurious alerts)
     st = { strategies: {} };
     if (env.STATE_URL) { try { const g = await (await fetch(env.STATE_URL, { headers: { "User-Agent": UA } })).json(); if (g && g.strategies) st.strategies = g.strategies; st.seeded = true; } catch (e) {} }
@@ -283,49 +286,75 @@ export async function signalAlerts(env, opts = {}) {
   const now = opts.now ? new Date(opts.now) : new Date();
   const today = etDate(now.getTime());
   const result = { id: now.toISOString(), session: today, trigger: opts.trigger || "manual", dry: !!opts.dry, messages: [] };
-  const st = await readAlertState(env);
-  const log = await readAlerts(env);
+  const stored=await checkpoint(env.OWNER);
+  const st=stored?JSON.parse(stored.body):await readAlertState(env);
+  const original=structuredClone(st);
   const out = [];   // new log entries
   try {
     if (!opts.dry && !opts.force && st.lastSession === today) return { ...result, status: "already-ran" };
     const { days } = await tradingDays(env, now);
     if (!days.includes(today)) return { ...result, status: "not-a-trading-day" };
-    const { list, activeName } = await alertStrategies(env);
-    if (!list.length) return { ...result, status: "no-strategies" };
-    const s = await loadSeries(env, today + "~", today,list.map(x=>({...ENGINE_DEFAULTS,...x.params})));   // must include TODAY's completed close
+    const failures=[];
+    const { list, activeName, activeId } = await alertStrategies(env,failures);
+    if (!list.length&&!failures.length) return { ...result, status: "no-strategies" };
+    const s = await loadSeries(env, today + "~", today,[],days);   // must include TODAY's completed close
     result.asof = today; result.source = s.source;
-    const sig = hash(JSON.stringify(list.map(x => [x.name, x.params])));
+    const sig = hash(JSON.stringify(list.map(x => [x.id||null,x.name, x.params])));
     if (st.sig && st.sig !== sig) {
       const body = ["ALERT SETTINGS CHANGED", "Now monitoring " + list.length + " strategy(ies):", "  " + list.map(x => x.name).join(", "), "", "Detected at the after-close check.", "Educational tool, not investment advice."].join("\n");
       out.push({ kind: "settings", subject: "[Strategy] Alert settings changed", body });
     }
     st.sig = sig;
     for (const x of list) {
+      const duplicates=list.filter(y=>y.name===x.name).length>1;
+      const key=x.id?"id:"+x.id:"name:"+x.name;
+      const label=duplicates?x.name+" ["+(x.id||"missing ID")+"]":x.name;
+      try {
+      if((duplicates&&!x.id)||(x.id&&list.filter(y=>y.id===x.id).length>1))throw Error("Ambiguous strategy identity");
       const p = { ...ENGINE_DEFAULTS, ...x.params }, alab = String(p.anchorKey || "jepq").toUpperCase();
       const tw = computeTarget(s, p);
       const tgt = {tqqq:tw.tqqq,sqqq:tw.sqqq,jepq:tw.jepq,tlt:tw.tlt};
-      const prev = st.strategies[x.name], pt = (prev && prev.target) || {};
+      const priorKey="name:"+x.name;
+      const prev=st.strategies[key]||(!duplicates&&(st.strategies[priorKey]||Object.hasOwn(st.strategies,x.name)&&st.strategies[x.name]));
+      const pt=prev?.target||{};
+      if(!duplicates){
+        if(key!==priorKey)delete st.strategies[priorKey];
+        if(!x.name.startsWith("id:")&&!x.name.startsWith("name:"))delete st.strategies[x.name];
+      }
       const {drift,threshold:thr,changed} = globalThis.Engine.targetChange(pt,tgt,p);
       const head = tw.whip ? "Whipsaw → TLT" : stateLabel(tw.h), bd = breakdown(tw, p);
       if (prev && (changed || opts.force)) {
-        const tag = `${x.name}  [${p.enginePct}% engine / ${alab} anchor]` + (activeName && x.name !== activeName ? "  (alerts only — not the active paper strategy)" : "");
+        const tag = `${label}  [${p.enginePct}% engine / ${alab} anchor]` + (activeName && (activeId&&x.id?activeId!==x.id:x.name!==activeName) ? "  (alerts only — not the active paper strategy)" : "");
         const prevStr = pt.tqqq != null ? pctw(pt, alab) : "n/a";
         const body = `LEVERAGED ROTATION — TARGET CHANGE\nStrategy: ${tag}\nAs of ${today} close\n\nState : ${head}  (hedge score ${tw.h.toFixed(2)} / 1.0)\nTarget: ${pctw(tw, alab)}\nPrev  : ${prevStr}\n\nSignals: ${bd}\n\nAnchor sleeve = ${alab}. ${cadenceText(p)}\nEducational tool, not investment advice.`;
-        out.push({ kind: "signal", strategy: x.name, subject: `[Strategy] ${x.name}: TARGET → ${head} (${pctw(tw, alab)})`, body });
+        out.push({ kind: "signal", strategy: label, subject: `[Strategy] ${label}: TARGET → ${head} (${pctw(tw, alab)})`, body });
       }
-      result.messages.push({ strategy: x.name, state: head, h: +tw.h.toFixed(3), target: pctw(tw, alab), drift: +drift.toFixed(4), threshold: thr, alert: !!(prev && (changed || opts.force)), initialized: !prev });
-      st.strategies[x.name] = { asof: today, state: head, score: +tw.h.toFixed(4), target: tgt, breakdown: bd, updated: now.toISOString() };
+      result.messages.push({ id:x.id,strategy: label, state: head, h: +tw.h.toFixed(3), target: pctw(tw, alab), drift: +drift.toFixed(4), threshold: thr, alert: !!(prev && (changed || opts.force)), initialized: !prev });
+      st.strategies[key] = { asof: today, state: head, score: +tw.h.toFixed(4), target: tgt, breakdown: bd, updated: now.toISOString() };
+      }catch(error){
+        failures.push(label+" — "+error.message);
+      }
+    }
+    if(failures.length){
+      result.failures=failures;
+      out.push({kind:"error",subject:"[Strategy] Incomplete alert coverage "+today,
+        body:"Unable to evaluate these strategies\n"+failures.join("\n")});
     }
     st.lastSession = today;
-    result.status = out.length ? "alerted" : "no-change";
+    result.status = failures.length?"partial":out.length ? "alerted" : "no-change";
   } catch (e) {
+    out.length=0;
     result.status = "error"; result.error = String(e.message || e);
     if (opts.final) out.push({ kind: "error", subject: "[Strategy] Signal check ERROR (" + today + ")", body: "SIGNAL ALERT CHECK FAILED\nSession: " + today + "\nError: " + result.error + "\n\nNo alert could be computed today. Check the Worker logs (npx wrangler tail)." });
   }
   if (opts.dry) { result.wouldSend = out.map(m => m.subject); return result; }
-  if (result.status !== "error") await kvPut(env, "alertState", st);
-  for (const m of out) { m.id = now.toISOString() + "#" + log.length + out.indexOf(m); m.session = today; m.notified = false; m.telegramSent = await telegram(env, m.body, m.id); }
-  if (out.length) { await writeAlerts(env, out.concat(log)); await kickEmailNotifier(env); }
+  if(result.status==="error"&&!opts.final)return result;
+  const token=crypto.randomUUID();
+  out.forEach((m,i)=>Object.assign(m,{id:now.toISOString()+"#"+token+"-"+i,session:today,notified:false}));
+  if(!await enqueue(env.OWNER,stored?.revision??0,result.status==="error"?original:st,out))
+    return {...result,status:"already-ran"};
+  for(const m of out)m.telegramSent=await telegram(env,m.body,m.id);
+  if(out.length)await kickEmailNotifier(env);
   result.sent = out.map(m => ({ subject: m.subject, telegram: m.telegramSent }));
   return result;
 }
@@ -371,7 +400,8 @@ export default {
           list.push(...history.events);
           list.sort((a,b)=>b.id.localeCompare(a.id));
         }
-        await receipts(env.OWNER,list);
+        if(!isRuns)list.unshift(...await queuedAlerts(env.OWNER));
+        for(let i=0;i<list.length;i+=80)await receipts(env.OWNER,list.slice(i,i+80));
         return json(isRuns ? { runs: list, recovery } : { alerts: list }, 200, o);
       }
       if (url.pathname === "/run-now" && req.method === "POST") {   // defaults to a DRY run (computes, places nothing)
@@ -412,6 +442,7 @@ export default {
         for (const s of syms) {
           try {
             const r = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(s)}?period1=${p1}&period2=${p2}&interval=1d&events=div`, { headers: { "User-Agent": UA, "Accept": "application/json" } });
+            if(!r.ok)throw Error("Distribution source unavailable");
             const res = (await r.json()).chart.result[0];
             const ts = res.timestamp || [], close = res.indicators.quote[0].close, divs = (res.events && res.events.dividends) || {};
             for (const k in divs) {
@@ -424,13 +455,15 @@ export default {
         let credited;
         try {
           const a = await alpaca(env, "/v2/account/activities?activity_types=DIV,DIVCGL,DIVCGS,DIVFEE,DIVFT,DIVNRA,DIVROC,DIVTW,DIVTXEX&after=" + since + "&page_size=100");
-          credited = (Array.isArray(a) ? a : []).map(x => ({ date: x.date, symbol: x.symbol, amount: +x.net_amount, type: x.activity_type }));
+          if(!Array.isArray(a)||a.length>=100)throw Error("Incomplete credit history");
+          credited = a.map(x => ({ date: x.date, symbol: x.symbol, amount: +x.net_amount, type: x.activity_type }));
         } catch (e) { credited = { error: String(e.message || e) }; }
         distributions.sort((a, b) => String(a.exDate).localeCompare(String(b.exDate)));
         return json({ since, distributions, credited }, 200, o);
       }
       if (url.pathname === "/orders") {
-        let oo = []; try { oo = await alpaca(env, "/v2/orders?status=all&limit=50&direction=desc"); } catch (e) {}
+        const oo=await alpaca(env,"/v2/orders?status=all&limit=50&direction=desc");
+        if(!Array.isArray(oo))throw Error("Order history unavailable");
         return json({ orders: (Array.isArray(oo) ? oo : []).map(z => ({ symbol: z.symbol, side: z.side, qty: +z.filled_qty || +z.qty || 0, notional: z.notional != null ? +z.notional : null, price: +z.filled_avg_price || null, status: z.status, submitted: z.submitted_at, filled: z.filled_at })) }, 200, o);
       }
       if (url.pathname === "/account") {
@@ -452,7 +485,7 @@ export default {
         if(!days.includes(today)||!clock.is_open||!previous||body.asOf!==previous)
           return json({error:"Manual execution requires an open session and the latest completed session in the dashboard."},409,o);
         const p=act.params;
-        const series=await loadSeries(env,today,previous,[p]);
+        const series=await loadSeries(env,today,previous,[p],days);
         const expected=validTargets(toTargets(computeTarget(series,p),p.anchorKey));
         if(requested.length!==expected.length||expected.some(x=>!requested.some(t=>t.symbol===x.symbol&&Math.abs(x.weight-t.weight)<1e-7)))
           return json({error:"Local target differs from the Worker. Refresh before submitting."},409,o);

@@ -41,7 +41,7 @@ export function parseYahoo(j) {
 // caller refuse to act when the LATEST VIX is a carried-forward value.
 export function buildSeries(T, V, today) {
   const all = Object.keys(T.adj).filter(d => d < today && T.adj[d] != null).sort();
-  const out = { dates: [], tqqq: [], tqqq_high: [], tqqq_low: [], tqqq_close: [], vix: [], filled: 0, lastVixFilled: false };
+  const out = { dates: [], tqqq: [], tqqq_high: [], tqqq_low: [], tqqq_close: [], vix: [], filled: 0, repairedDates: [], lastVixFilled: false };
   let ratio = null, vix = null;   // ratio = close / adjusted close from the last complete bar
   for (const d of all) {
     const adj = T.adj[d];
@@ -51,7 +51,7 @@ export function buildSeries(T, V, today) {
     let vixFilled = false;
     if (V.adj[d] != null) vix = V.adj[d]; else if (vix != null) { vixFilled = true; fill = true; } else continue;   // no VIX yet
     out.dates.push(d); out.tqqq.push(adj); out.tqqq_close.push(close); out.tqqq_high.push(Math.max(high, close)); out.tqqq_low.push(Math.min(low, close)); out.vix.push(vix);
-    if (fill) out.filled++;
+    if (fill) {out.filled++;out.repairedDates.push(d);}
     out.lastVixFilled = vixFilled;
   }
   return out;
@@ -66,6 +66,19 @@ export function seriesFromDataset(d, today) {
 }
 
 // Target weights for the latest completed session — identical call to the backtest's targetWeights.
+export function validateSessions(series,calendar,last) {
+  const expected=calendar.filter(x=>x<=last);
+  if(expected.length<151||expected.at(-1)!==last||expected.some((x,i)=>i&&x<=expected[i-1]))
+    throw Error("Invalid trading calendar through "+last);
+  // Yahoo supplies 420 calendar days and the fallback supplies 320 sessions.
+  // Validate the whole overlapping window, including the recursive indicator seed.
+  const required=expected.slice(-Math.max(280,series.dates.length));
+  const observed=series.dates.filter(x=>x>=required[0]);
+  const bad=required.find((x,i)=>x!==observed[i]);
+  const repaired=series.repairedDates?.find(x=>x>=required[0]);
+  if(bad||observed.length!==required.length||repaired)
+    throw Error("Missing, unexpected or repaired market session "+(bad||repaired||observed.at(-1)));
+}
 export function computeTarget(series, p) {
   const n=series.dates.length;
   const windows=[p.smaWindow,p.volWindow,p.rsiWindow,p.adxWindow??14,p.erWindow??10];
