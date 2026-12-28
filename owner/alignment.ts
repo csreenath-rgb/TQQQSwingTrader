@@ -29,6 +29,8 @@ export function alignment(input: unknown) {
 export function monitor(read: () => Promise<unknown>, connected: () => boolean, local=()=>"") {
   const status = document.getElementById("alignmentStatus")!;
   let generation = 0;
+  // Defer request construction until the preceding response supplies its revision.
+  let queue: Promise<void> = Promise.resolve();
   function show(level: string, text: string) {
     status.dataset.level = level;
     status.textContent = text + " · " + new Date().toLocaleTimeString();
@@ -40,7 +42,9 @@ export function monitor(read: () => Promise<unknown>, connected: () => boolean, 
       return;
     }
     try {
-      const result = await (write || read)();
+      const operation = queue.then(write || read);
+      queue = operation.then(() => undefined, () => undefined);
+      const result = await operation;
       if (id === generation) {
         const report = alignment(write ? z.object({cfg:z.unknown()}).parse(result).cfg : result);
         const issue=local(); show(issue?'warning':report.level,report.text+(issue?' · '+issue:''));

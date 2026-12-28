@@ -66,7 +66,14 @@ try {
       if (path === "/config" && request.method() === "POST") configWrites++;
       assert.equal((await call("/owner/read",session)).status,200);
       if (path === "/config") {
-        if (body) {assert.equal(JSON.parse(body).revision,config.revision); Object.assign(config,JSON.parse(body)); config.revision++;}
+        if (body) {
+          // Hold the first response until the next UI change has been dispatched.
+          if(configWrites===1) await new Promise(resolve=>setTimeout(resolve,350));
+          const patch=JSON.parse(body);
+          assert.equal(patch.revision,config.revision);
+          Object.assign(config,patch);
+          config.revision++;
+        }
         return route.fulfill({headers:{"access-control-allow-origin":"*"},json:body ? {cfg:config} : config});
       }
       if (path === "/strategy-backup") { backups++; versions.versions=JSON.parse(body).versions; }
@@ -123,6 +130,7 @@ try {
   await page.click('[data-chart="drawdown"]');
   await page.uncheck('[data-cmp="qqq"]');
   await page.waitForTimeout(1200);
+  if(versions.versions.length) assert.equal(config.revision,3);
   assert.equal(stored.settings.auto,true);
   assert.equal(stored.settings.theme,"dark");
   assert.equal(stored.settings.chart,"drawdown");
