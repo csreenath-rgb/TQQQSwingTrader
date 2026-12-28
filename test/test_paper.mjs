@@ -58,10 +58,10 @@ ok("near-close: market closed -> never in window", !W("2026-12-11T16:00:00-05:00
 ok("isSameDay only for sameClose", S.isSameDay({ executeTiming: "sameClose" }) && !S.isSameDay({ executeTiming: "nextOpen" }) && !S.isSameDay({}));
 const X = { adj: { "2026-12-10": 50 }, close: { "2026-12-10": 100, "2026-12-11": 95 }, high: { "2026-12-11": 96 }, low: { "2026-12-11": 94 } };
 S.patchToday(X, { regularMarketPrice: 93, regularMarketTime: Date.parse("2026-12-11T20:44:00Z") / 1000 }, "2026-12-11", "2026-12-10");
-ok("live price becomes today's provisional close on the adjusted basis", X.close["2026-12-11"] === 93 && X.adj["2026-12-11"] === 46.5 && X.low["2026-12-11"] === 93 && X.high["2026-12-11"] === 96);
+ok("live price becomes today's provisional close on the adjusted basis", X.close["2026-12-11"] === 93 && X.adj["2026-12-11"] === 93 && X.low["2026-12-11"] === 93 && X.high["2026-12-11"] === 96);
 const Y = { adj: { "2026-12-10": 50 }, close: { "2026-12-10": 100, "2026-12-11": 95 }, high: {}, low: {} };
 S.patchToday(Y, { regularMarketPrice: 80, regularMarketTime: Date.parse("2026-12-10T20:59:00Z") / 1000 }, "2026-12-11", "2026-12-10");
-ok("a live price from another day is ignored", Y.close["2026-12-11"] === 95 && Y.adj["2026-12-11"] === 47.5);
+ok("a live price from another day is ignored", Y.close["2026-12-11"] === 95 && Y.adj["2026-12-11"] === 95);
 
 // ---- Yahoo bars with missing fields (2026-12-23 skipped trade) ----
 const T2 = { adj: { "2026-12-18": 50, "2026-12-21": 51, "2026-12-22": 49, "2026-12-23": 52 }, close: { "2026-12-18": 100, "2026-12-21": 102, "2026-12-22": null, "2026-12-23": 104 },

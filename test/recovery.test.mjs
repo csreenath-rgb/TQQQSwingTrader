@@ -82,6 +82,38 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
       return f;
     }
     const split=[{symbol:"TQQQ",weight:.85},{symbol:"JEPQ",weight:.15}];
+    await t.test("pending replacement stays frozen through the successor fill",async()=>{
+      const f=await fixture();f.status="pending_replace";
+      const j=await f.begin();assert.equal(j.monitoring,true);assert.equal(j.status,"review");
+      Object.assign(f.orders[0],{status:"replaced",replaced_by:"next"});
+      await f.tick();
+      f.orders.push({...f.orders[0],id:"next",client_order_id:"other",replaced_by:null,status:"filled",filled_qty:10});
+      await f.tick();
+      const final=(await tracking(db)).latest;
+      assert.equal(final.status,"review");assert.equal(final.monitoring,false);
+      assert.equal(final.results[0].orderId,"next");assert.equal(final.results[0].filled,10);
+      assert.equal(f.orders.length,2);
+    });
+    await t.test("poll a quick fill before the next scheduled check and stop at the close",async()=>{
+      for(const close of [false,true]){
+        const f=await fixture();f.qty={};f.cash=1000;
+        f.services.waitForFill=async()=>{
+          const o=f.orders[0];Object.assign(o,{status:"filled",filled_qty:8.5});
+          f.qty={TQQQ:8.5};f.cash=150;f.closed=close;
+        };
+        const j=await start(f.services,meta,split,.1,false);
+        assert.equal(f.orders.length,close?1:2);
+        assert.equal(j.status,close?"review":"pending-buys");
+      }
+    });
+    await t.test("a broken row cannot block the ninth session",async()=>{
+      const f=await fixture();await f.begin();
+      for(let i=1;i<=9;i++)await db.prepare("INSERT INTO recovery(session,body,active) VALUES(?,?,1)").bind("2090-01-0"+i,"invalid").run();
+      await f.tick();
+      assert.equal(f.orders.length,1);
+      assert.equal((await db.prepare("SELECT expires FROM recovery WHERE session=?").bind(meta.session).first()).expires,0);
+      assert.equal((await db.prepare("SELECT count(*) AS n FROM recovery WHERE expires>0").first()).n,9);
+    });
     await t.test("fresh history blocks a second purchase after outside activity",async()=>{
       const f=await fixture();f.qty={};f.cash=1000;
       const broker=f.services.broker;
@@ -228,17 +260,19 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
       Object.assign(strategy.params,{executeTiming:"sameClose",trendBuffer:5,bearShortOnly:true});
       await db.prepare("UPDATE paper_config SET body=?").bind(JSON.stringify({activeStrategy:strategy})).run();
       const env={OWNER:db,CONFIG:await mf.getKVNamespace("CONFIG"),ALPACA_BASE:"https://broker.test",ALPACA_KEY:"x",ALPACA_SECRET:"x"};
-      let staleQqq=false; const asked=new Set();
+      env.DATA_URL="mock";
+      let staleQqq=false,marketOpen=true; const asked=new Set();
       const chart=(name,close,adj,hi=close,lo=close)=>({chart:{result:[{timestamp:days.map(x=>Date.parse(x+"T15:00:00Z")/1000),
         meta:{regularMarketPrice:close.at(-1),regularMarketTime:now/1000-(name==="QQQ"&&staleQqq?7200:60)},
         indicators:{quote:[{close,high:hi,low:lo,open:close}],adjclose:[{adjclose:adj}]}}]}});
       const tail=k=>d[k].slice(-621);
       const answer=url=>{
+        if(url==="mock")return Object.fromEntries(["dates","tqqq","tqqq_close","tqqq_high","tqqq_low","vix","qqq"].map(k=>[k,d[k].slice(0,-1)]));
         if(url.includes("yahoo")){
           const name=decodeURIComponent(url).match(/chart\/([^?]+)/)[1]; asked.add(name);
           return name==="TQQQ"?chart(name,tail("tqqq_close"),tail("tqqq"),tail("tqqq_high"),tail("tqqq_low")):chart(name,tail(name==="QQQ"?"qqq":"vix"),tail(name==="QQQ"?"qqq":"vix"));
         }
-        if(url.includes("/v2/clock"))return {is_open:true,timestamp:new Date(now).toISOString(),next_open:today+"T14:30:00Z",next_close:today+"T18:00:00Z"};
+        if(url.includes("/v2/clock"))return {is_open:marketOpen,timestamp:new Date(now).toISOString(),next_open:today+"T14:30:00Z",next_close:today+"T18:00:00Z"};
         if(url.includes("/v2/calendar"))return days.map(date=>({date,open:"09:30",close:"16:00"}));
         if(url.includes("/v2/account"))return {equity:"1000",cash:"1000",trading_blocked:false,account_blocked:false};
         return [];
@@ -256,7 +290,11 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
       const alert=await worker.exports.signalAlerts(env,{dry:true,now:Date.parse(today+"T22:00:00Z")});
       assert(asked.has("QQQ")&&alert.messages.length===1&&!alert.failures,JSON.stringify(alert));
       staleQqq=true;
-      assert.notEqual((await worker.exports.closeRebalance(env,{dry:true,now})).source,"yahoo-intraday");
+      assert.equal((await worker.exports.closeRebalance(env,{dry:true,now})).status,"error");
+      marketOpen=false;
+      const preview=await worker.exports.closeRebalance(env,{dry:true,force:true,now});
+      assert.equal(preview.signalDate,days.at(-2),JSON.stringify(preview));
+      assert.match(preview.source,/validated completed session/);
     });
     for(const issue of ["foreign","closed","revision","rejected","unexplained holdings"]){
       await t.test(issue+" blocks purchases",async()=>{

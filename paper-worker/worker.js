@@ -6,7 +6,7 @@ import { readConfig, updateConfig } from "../owner/config.ts";
 import { start, resume, tracking } from "../owner/recovery.ts";
 import { validTargets, reconcile } from "../owner/execution.ts";
 import { planRebalance } from "./rebalance.mjs";
-import { ENGINE_DEFAULTS, etDate, validateSessions, parseYahoo, buildSeries, seriesFromDataset, computeTarget, toTargets, cadenceDue, bandFor, closeWindow, isSameDay, patchToday } from "./signal.mjs";
+import { ENGINE_DEFAULTS, etDate, extendHistory, validateSessions, parseYahoo, buildSeries, seriesFromDataset, computeTarget, toTargets, cadenceDue, bandFor, closeWindow, isSameDay, patchToday } from "./signal.mjs";
 const cors = o => ({ "Access-Control-Allow-Origin": o, "Access-Control-Allow-Methods": "GET,POST,OPTIONS", "Access-Control-Allow-Headers": "content-type,x-access-token,x-dashboard-session", "Access-Control-Max-Age": "86400" });
 const json = (obj, status, o) => new Response(JSON.stringify(obj), { status: status || 200, headers: { "content-type": "application/json", ...cors(o) } });
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36";
@@ -29,12 +29,12 @@ const writeAlerts = (env, a) => kvPut(env, "alerts", a.slice(0, 50));
 async function tradingDays(env, now) {
   const today = etDate(now.getTime());
   const cal = await alpaca(env, "/v2/calendar?start=" + etDate(now.getTime() - 500 * 864e5) + "&end=" + today);
-  return { today, days: (Array.isArray(cal) ? cal : []).map(c => c.date) };
+  return { today, calendar:cal, days: (Array.isArray(cal) ? cal : []).map(c => c.date) };
 }
 
 const brokerFor = env => (path,method,body) => alpaca(env,path,method,body);
 function services(env) {
-  return {db:env.OWNER,broker:brokerFor(env),planner:planRebalance,notify:async job=>{
+  return {waitForFill:()=>new Promise(resolve=>setTimeout(resolve,1200)),db:env.OWNER,broker:brokerFor(env),planner:planRebalance,notify:async job=>{
     await telegram(env,describeRun(job),job.id);
     await kickEmailNotifier(env);
   }};
@@ -71,27 +71,31 @@ async function yahooJSON(ticker) {
   }
   throw new Error("Yahoo unavailable for " + ticker + " (" + last + ")");
 }
+async function historySeed(env,cutoff) {
+  const response=await fetch(env.DATA_URL,{headers:{"User-Agent":UA}});
+  if(!response.ok)throw Error("Cannot verify dashboard signal history");
+  const seed=seriesFromDataset(await response.json(),cutoff);
+  if(seed.dates[0]!=="2010-02-11"||seed.dates.some((x,i)=>i&&x<=seed.dates[i-1]))throw Error("Incomplete indicator seed");
+  return seed;
+}
 async function loadSeries(env, cutoff, expectedLast, strategies, calendar, needQqq = strategies.some(p => p.bearShortOnly)) {
   function ready(series,source){
     validateSessions(series,calendar,expectedLast);
     for(const p of strategies)computeTarget(series,p);
     return {...series,source};
   }
+  const base=await historySeed(env,cutoff);
+  if(base.dates.at(-1)===expectedLast)return ready(base,'dataset');
   const notes = [];
   try {
     const Q = needQqq ? parseYahoo(await yahooJSON("QQQ")) : null;
     const s = buildSeries(parseYahoo(await yahooJSON("TQQQ")), parseYahoo(await yahooJSON("^VIX")), cutoff, Q);
-    if (s.dates.length > 150 && s.dates[s.dates.length - 1] === expectedLast && !s.lastVixFilled) return ready(s,"yahoo");
+    if (s.dates.length > 150 && s.dates[s.dates.length - 1] === expectedLast && !s.lastVixFilled) {
+      validateSessions(s,calendar,expectedLast);
+      return ready(extendHistory(base,s),"yahoo");
+    }
     notes.push("yahoo ends " + s.dates[s.dates.length - 1]);
   } catch (e) { notes.push(String(e.message || e)); }
-  if (env.DATA_URL) {
-    try {
-      const d = await (await fetch(env.DATA_URL, { headers: { "User-Agent": UA } })).json();
-      const s = seriesFromDataset(d, cutoff);
-      if (s.dates.length > 150 && s.dates[s.dates.length - 1] === expectedLast) return ready(s,"dataset");
-      notes.push("dataset ends " + s.dates[s.dates.length - 1]);
-    } catch (e) { notes.push("dataset: " + (e.message || e)); }
-  }
   throw new Error("No price data through " + expectedLast + " — not acting on stale data (" + notes.join("; ") + ")");
 }
 
@@ -196,7 +200,10 @@ async function loadSeriesIntraday(env, today, prev, nowMs, days, p) {
   }
   const age = (nowMs / 1000 - ((tj.chart.result[0].meta || {}).regularMarketTime || 0)) / 60;
   if (age > 20) throw new Error("Live TQQQ price is " + Math.round(age) + " min old — not trading on stale intraday data");
-  return { ...s, source: "yahoo-intraday", priceAgeMin: Math.round(age) };
+  const base=await historySeed(env,today);
+  const live=extendHistory(base,s);
+  validateSessions(live,days,today);
+  return { ...live, source: "yahoo-intraday", priceAgeMin: Math.round(age) };
 }
 export async function closeRebalance(env, opts = {}) {
   const now = opts.now ? new Date(opts.now) : new Date();
@@ -216,14 +223,18 @@ export async function closeRebalance(env, opts = {}) {
     entry.minutesToClose = Math.round(w.mins);
     if (!opts.force && !w.inWindow) return { ...entry, status: "outside-window" };
     lastChance = w.mins <= 11 || !!opts.force;
-    const { days } = await tradingDays(env, now);
+    const { days,calendar } = await tradingDays(env, now);
     const prev = days.filter(d => d < today).pop();
     const p = { ...ENGINE_DEFAULTS, ...act.params };
     let s;
     try { s = await loadSeriesIntraday(env, today, prev, now.getTime(),days,p); }
     catch (e) {
-      if (!entry.dry) throw e;   // previews outside market hours fall back to the last completed close
-      s = { ...buildSeries(parseYahoo(await yahooJSON("TQQQ")), parseYahoo(await yahooJSON("^VIX")), today + "~", p.bearShortOnly ? parseYahoo(await yahooJSON("QQQ")) : null), source: "last close (market not in session — the live run uses the price ~15 min before the close)" };
+      if (!entry.dry || clock.is_open!==false) throw e;
+      const close=calendar.find(x=>x.date===today)?.close;
+      const time=now.toLocaleTimeString("en-GB",{timeZone:"America/New_York",hour:"2-digit",minute:"2-digit"});
+      const last=close&&time>=close.slice(0,5)?today:prev;
+      s=await loadSeries(env,last+"~",last,[p],days);
+      s.source+=" (validated completed session)";
     }
     entry.signalDate = s.source === "yahoo-intraday" ? today + " (live, ~" + entry.minutesToClose + " min before close)" : s.dates[s.dates.length - 1];
     entry.source = s.source;
@@ -425,16 +436,19 @@ export default {
         return await kickEmailNotifier(env,true) ? json({queued:true},202,o) : json({error:"Test dispatch failed"},502,o);
       }
       if (url.pathname === "/fills") {   // every fill since `since` (oldest first), for the FIFO tax estimate
-        const since = /^\d{4}-\d{2}-\d{2}$/.test(url.searchParams.get("since") || "") ? url.searchParams.get("since") : etDate(Date.now() - 400 * 864e5);
-        const fills = []; let token = "";
+        const since="1970-01-01";
+        const fills = []; let complete=false; const seen=new Set(); let token = "";
         for (let page = 0; page < 40; page++) {
           const a = await alpaca(env, "/v2/account/activities/FILL?direction=asc&page_size=100&after=" + since + (token ? "&page_token=" + encodeURIComponent(token) : ""));
-          const arr = Array.isArray(a) ? a : [];
+          if(!Array.isArray(a)||a.some(x=>!x.id||!x.symbol||!['buy','sell'].includes(x.side)||!(+x.qty>0)||!(+x.price>0)||!Number.isFinite(Date.parse(x.transaction_time))))break;
+          if(a.some(x=>seen.has(x.id))||new Set(a.map(x=>x.id)).size!==a.length)break;
+          const arr=a;
+          for(const x of arr)seen.add(x.id);
           for (const x of arr) fills.push({ time: x.transaction_time, symbol: x.symbol, side: x.side, qty: +x.qty, price: +x.price });
-          if (arr.length < 100) break;
+          if (arr.length < 100){complete=true;break}
           token = arr[arr.length - 1].id;
         }
-        return json({ since, fills }, 200, o);
+        return json({ since, complete, fills:complete?fills:[] }, 200, o);
       }
       if (url.pathname === "/dividends") {   // distributions paid (Yahoo) vs dividends credited to the account (Alpaca)
         const since = /^\d{4}-\d{2}-\d{2}$/.test(url.searchParams.get("since") || "") ? url.searchParams.get("since") : etDate(Date.now() - 365 * 864e5);
@@ -457,7 +471,7 @@ export default {
         let credited;
         try {
           const a = await alpaca(env, "/v2/account/activities?activity_types=DIV,DIVCGL,DIVCGS,DIVFEE,DIVFT,DIVNRA,DIVROC,DIVTW,DIVTXEX&after=" + since + "&page_size=100");
-          if(!Array.isArray(a)||a.length>=100)throw Error("Incomplete credit history");
+          if(!Array.isArray(a)||a.length>=100||a.some(x=>!x.date||!x.symbol||x.net_amount==null||!Number.isFinite(+x.net_amount)))throw Error("Incomplete credit history");
           credited = a.map(x => ({ date: x.date, symbol: x.symbol, amount: +x.net_amount, type: x.activity_type }));
         } catch (e) { credited = { error: String(e.message || e) }; }
         distributions.sort((a, b) => String(a.exDate).localeCompare(String(b.exDate)));
@@ -473,6 +487,12 @@ export default {
         const positions = await alpaca(env, "/v2/positions");
         let history = null;
         try { const h = await alpaca(env, "/v2/account/portfolio/history?period=1A&timeframe=1D"); history = { timestamp: h.timestamp, equity: h.equity }; } catch (e) { history = { error: String(e.message || e) }; }
+        if(history?.timestamp?.length){
+          try{
+            const from=etDate(history.timestamp[0]*1000);
+            history.calendar=await alpaca(env,"/v2/calendar?start="+from+"&end="+etDate(Date.now()));
+          }catch{history.calendar=[]}
+        }
         return json({ equity: +acct.equity, last_equity: +acct.last_equity, cash: +acct.cash, buying_power: +acct.buying_power, status: acct.status,
           positions: positions.map(p => ({ symbol: p.symbol, qty: +p.qty, market_value: +p.market_value, avg_entry: +p.avg_entry_price, price: +p.current_price, unrealized_pl: +p.unrealized_pl, unrealized_plpc: +p.unrealized_plpc })), history }, 200, o);
       }
@@ -510,6 +530,8 @@ export default {
     const c = event.cron || "", min = new Date(event.scheduledTime || Date.now()).getUTCMinutes();
     // Reads and dry runs never advance existing plans.
     ctx.waitUntil(resume(services(env)).catch(e=>console.error("Recovery check failed",e.message)));
+    // Earlier five-minute ticks only reconcile previously reserved plans.
+    if(c.startsWith("*/5")&&new Date(event.scheduledTime||Date.now()).getUTCHours()<16)return;
     const job = c.includes(" 21 ") ? ["signalAlerts", signalAlerts(env, { trigger: "cron " + c, final: min >= 45 })]
       : c.startsWith("*/5") ? ["closeRebalance", closeRebalance(env, { trigger: "cron " + c })]
       : ["autoRebalance", autoRebalance(env, { trigger: "cron " + c })];

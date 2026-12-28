@@ -3,23 +3,31 @@ import {z} from "zod";
 import {prepare, snapshot, openOrders, validTargets, type Broker, type Planner, type Order, type Plan, type Target} from "./execution";
 
 
-type Action=Order & {client:string; orderId?:string; status:string; ok:boolean; filled:number};
+type Action=Order & {replacement?:string;client:string; orderId?:string; status:string; ok:boolean; filled:number};
 type Meta={session:string;revision:number;executionRevision?:number;strategy:string;trigger:string;signalDate?:string};
 type Job=Meta & {monitoring?:boolean;id:string;started:string;updated:string;status:string;error?:string;active:boolean;
   targets:Target[];plan:Plan;band:number;equity:number;qty:Record<string,number>;results:Action[];attempts:number};
-type Services={db:D1Database;broker:Broker;planner:Planner;notify:(job:Job)=>Promise<void>};
+type Services={db:D1Database;broker:Broker;planner:Planner;waitForFill?:()=>Promise<void>;notify:(job:Job)=>Promise<void>};
 const dateET=(iso:string)=>new Date(iso).toLocaleDateString("en-CA",{timeZone:"America/New_York"});
 const ticket=z.object({id:z.string().regex(/^[\w-]+$/),client_order_id:z.string(),symbol:z.string(),side:z.string(),
-  status:z.string(),filled_qty:z.coerce.number().finite().nonnegative()});
+  replaced_by:z.string().regex(/^[\w-]+$/).nullish(),status:z.string(),filled_qty:z.coerce.number().finite().nonnegative()});
 const clock=z.object({is_open:z.boolean(),timestamp:z.string(),next_open:z.string(),next_close:z.string()});
 const pending=new Set(["accepted","new","pending_new","partially_filled","accepted_for_bidding","pending_cancel"]);
 class Stop extends Error {}
-const unresolved=(a:Action)=>a.status==="confirming"||pending.has(a.status);
+const terminal=new Set(["filled","rejected","expired","canceled"]);
+const unresolved=(a:Action)=>!!a.replacement||(a.status!=="waiting"&&!terminal.has(a.status));
 async function reconcileTickets(job:Job,broker:Broker){
   // A rejected sibling must never short-circuit reads of the remaining tickets.
   const failures:unknown[]=[];
   for(const a of job.results.filter(unresolved)){
     try{
+      if(a.replacement){
+        const o=ticket.parse(await broker("/v2/orders/"+a.replacement));
+        if(o.id!==a.replacement||o.symbol!==a.symbol||o.side!==a.side)throw new Stop("Replacement identity changed");
+        a.client=o.client_order_id;a.orderId=o.id;delete a.replacement;
+        verify(a,o);
+        throw new Stop("Replacement observed. Review holdings.");
+      }
       verify(a,await broker(a.orderId?"/v2/orders/"+a.orderId:"/v2/orders:by_client_order_id?client_order_id="+encodeURIComponent(a.client)));
     }catch(error){failures.push(error)}
   }
@@ -29,8 +37,10 @@ function verify(a:Action,raw:unknown){
   const o=ticket.parse(raw);
   if(o.client_order_id!==a.client||o.symbol!==a.symbol||o.side!==a.side||(a.orderId&&o.id!==a.orderId))
     throw new Stop("Broker order identity changed");
+  if(o.replaced_by)a.replacement=o.replaced_by;
   a.orderId=o.id; a.status=o.status; a.filled=o.filled_qty;
   a.ok=pending.has(o.status)||(o.status==="filled"&&o.filled_qty>0);
+  if(a.replacement)throw new Stop('Replacement pending. Check the replacement before trading.');
   if(!a.ok)throw new Stop(a.symbol+" order "+o.status);
 }
 function action(day:string,o:Order):Action{
@@ -168,6 +178,11 @@ async function advance(s:Services,day:string){
   try{
     if(!frozen)delete job.error;
     job.status=await run();
+    // Give an accepted ticket time to settle without resubmitting it.
+    for(let poll=0;poll<2 && s.waitForFill && ["pending-sales","pending-buys"].includes(job.status);poll++){
+      await s.waitForFill();
+      job.status=await run();
+    }
     job.attempts=0;
   }catch(e){
     job.attempts++;
@@ -190,8 +205,17 @@ async function advance(s:Services,day:string){
   return job;
 }
 export async function resume(s:Services){
-  const rows=await s.db.prepare("SELECT session FROM recovery WHERE active=1 ORDER BY session DESC LIMIT 8").all<{session:string}>();
-  for(const row of rows.results)await advance(s,row.session);
+  // Process today's deadline first. Page older records without a fixed cutoff.
+  let before="9999-12-31";
+  for(;;){
+    const rows=await s.db.prepare("SELECT session FROM recovery WHERE active=1 AND session<? ORDER BY session DESC LIMIT 8").bind(before).all<{session:string}>();
+    for(const row of rows.results){
+      before=row.session;
+      try{await advance(s,row.session)}
+      catch{console.error("Recovery check failed for session",row.session)}
+    }
+    if(rows.results.length<8)break;
+  }
 }
 export async function tracking(db:D1Database){
   const latest=await db.prepare("SELECT body FROM recovery ORDER BY session DESC LIMIT 1").first<{body:string}>();

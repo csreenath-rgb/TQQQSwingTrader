@@ -34,7 +34,7 @@ export function monitor(read: () => Promise<unknown>, connected: () => boolean, 
   function preview(){
     if(!cached || !connected())return;
     const report=alignment(cached), issue=local();
-    show(issue?'warning':report.level,report.text+(issue?' · '+issue:''));
+    show(issue&&report.level!=='unknown'?'warning':report.level,report.text+(issue?' · '+issue:''));
   }
   // Defer request construction until the preceding response supplies its revision.
   let queue: Promise<void> = Promise.resolve();

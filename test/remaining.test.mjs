@@ -39,7 +39,7 @@ test("atomic checkpoints, independent same-name alerts and bad windows",async()=
       Function("module","fetch",buildSync({entryPoints:[path],bundle:true,format:"cjs",write:false}).outputFiles[0].text)(mod,async(url,opt)=>{
         assert.equal(opt?.method||"GET","GET");
         if(url.includes("/calendar?"))return Response.json(tail.dates.map(date=>({date})));
-        return url==="mock"?Response.json(tail):new Response("",{status:503});
+        return url==="mock"?Response.json(load("data/strategy_data.json")):new Response("",{status:503});
       });
       return mod.exports;
     }

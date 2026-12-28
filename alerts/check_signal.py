@@ -315,10 +315,25 @@ def fetch_data(data_file):
     from scripts.market_sessions import completed_sessions, require_sessions
     start=(dt.datetime.now(dt.timezone.utc).date()-dt.timedelta(days=420)).isoformat()
     require_sessions([x for x in dates if x>=start],completed_sessions(start))
-    return (dates, [T["adj"][x] for x in dates], [V["adj"][x] for x in dates],
-            [T["high"][x] for x in dates], [T["low"][x] for x in dates], [T["close"][x] for x in dates], [Q["adj"][x] for x in dates])
+    with open(os.path.join(HERE, "..", "data", "strategy_data.json"), encoding="utf-8") as source:
+        base = json.load(source)
+    ref = base["dates"][-1]
+    if ref not in dates:
+        raise ValueError("No common signal session")
+    extra = [x for x in dates if x > ref]
+    def extend(key, raw, factor):
+        return base[key] + [math.floor(raw[x]*factor*1e6+0.5)/1e6 for x in extra]
+    scale = base["tqqq_close"][-1] / T["close"][ref]
+    return (base["dates"] + extra,
+            extend("tqqq", T["adj"], base["tqqq"][-1]/T["adj"][ref]),
+            extend("vix", V["adj"], 1),
+            extend("tqqq_high", T["high"], scale), extend("tqqq_low", T["low"], scale),
+            extend("tqqq_close", T["close"], scale),
+            extend("qqq", Q["adj"], base["qqq"][-1]/Q["adj"][ref]))
 
 def evaluate(p, dates, tq, vx, hi, lo, cl, qq=None, at_index=None):
+    if not len(dates)==len(hi)==len(lo)==len(cl) or any(not (0 < l <= c <= h) for l,c,h in zip(lo,cl,hi)):
+        raise ValueError("Invalid TQQQ range")
     sma, rsi, vol = indicators(tq, int(p["smaWindow"]), int(p["rsiWindow"]), int(p["volWindow"]))
     adx = compute_adx(hi, lo, cl, int(p.get("adxWindow", 14)))
     er = compute_er(tq, int(p.get("erWindow", 10)))

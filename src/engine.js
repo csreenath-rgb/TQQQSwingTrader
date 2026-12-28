@@ -266,14 +266,18 @@
     let sqqqExpSum = 0, tltExpSum = 0, bilExpSum = 0, hedgedDays = 0, vetoDays = 0, safetyDays = 0, whipDays = 0;
 
     const ASSETS = ["tqqq", "sqqq", "jepq", "tlt", "bil"];
-    const basis = { tqqq: 0, sqqq: 0, jepq: 0, tlt: 0, bil: 0 }, age = { tqqq: 0, sqqq: 0, jepq: 0, tlt: 0, bil: 0 };
+    const lots=Object.fromEntries(ASSETS.map(a=>[a,[]]));
+    const units=Object.fromEntries(ASSETS.map(a=>[a,0]));
+    let tradeDay=data.dates[i0], sweepCount=0, sweepCost=0;
     let yrST = 0, yrLT = 0, yrInc = 0, stCarry = 0, ltCarry = 0, totTax = 0, totST = 0, totLT = 0, totInc = 0;
     const yearTax = {}, yearEndV = {};
 
     let V = p.initialCapital;
     let tw = targetWeights(Math.max(0, i0 - lag), ind, data, p);
     let hold = { tqqq: V * tw.tqqq, sqqq: V * tw.sqqq, jepq: V * tw.jepq, tlt: V * tw.tlt, bil: V * tw.bil };
-    for (const a of ASSETS) { basis[a] = hold[a]; age[a] = 0; }
+    for (const a of ASSETS) if(hold[a]>0){
+      units[a]=hold[a];lots[a].push({date:tradeDay,qty:hold[a],price:1});
+    }
     let ptr = i0;
 
     function record() {
@@ -287,12 +291,27 @@
       wHist.push(wv); sqqqExpSum += wv.sqqq; tltExpSum += wv.tlt; bilExpSum += wv.bil;
       if (wv.sqqq > 0.001 || wv.tlt > 0.001 || wv.bil > 0.001) hedgedDays++;
     }
-    function buyAsset(a, amt) { const nv = hold[a] + amt; age[a] = nv > 1e-12 ? (hold[a] * age[a]) / nv : 0; basis[a] += amt; hold[a] = nv; }
-    function sellAsset(a, amt) {
-      if (hold[a] <= 1e-12) { hold[a] = 0; return; }
-      const f = Math.min(1, amt / hold[a]); const sb = basis[a] * f; const gain = amt - sb;
-      if (age[a] < 252) yrST += gain; else yrLT += gain;   // age is in trading days: 252 ≈ 1 calendar year
-      basis[a] -= sb; hold[a] -= amt; if (hold[a] < 1e-9) hold[a] = 0;
+    // Synthetic shares keep each lot's acquisition date while the price
+    // follows the sleeve's market value, including overnight moves.
+    function buyAsset(a,amt){
+      if(!(amt>0))return;
+      const price=units[a]>0&&hold[a]>0?hold[a]/units[a]:1;
+      const qty=amt/price;
+      lots[a].push({date:tradeDay,qty,price});
+      units[a]+=qty;hold[a]+=amt;
+    }
+    function sellAsset(a,amt){
+      if(!(hold[a]>0&&units[a]>0))return;
+      const price=hold[a]/units[a];
+      let left=amt/price;
+      while(left>0&&lots[a].length){
+        const lot=lots[a][0], qty=Math.min(left,lot.qty), gain=qty*(price-lot.price);
+        if(benchmarkLong(lot.date,tradeDay))yrLT+=gain;else yrST+=gain;
+        lot.qty-=qty;left-=qty;units[a]-=qty;
+        if(!lot.qty)lots[a].shift();
+      }
+      hold[a]-=amt;
+      if(hold[a]<1e-9){hold[a]=units[a]=0;lots[a]=[]}
     }
     function rebalanceTo(t, di) {
       const cw = { tqqq: hold.tqqq / V, sqqq: hold.sqqq / V, jepq: hold.jepq / V, tlt: hold.tlt / V, bil: hold.bil / V };
@@ -342,15 +361,21 @@
       hold.sqqq *= PX.sqqq[i] / (fromOpen ? OPX.sqqq[i] : PX.sqqq[i - 1]);
       hold.tlt  *= PX.tlt[i]  / (fromOpen ? OPX.tlt[i]  : PX.tlt[i - 1]);
       if (hold.bil > 0) hold.bil *= bilRet[i] / bilRet[i - 1];
-      for (const a of ASSETS) age[a] += 1;
+
       const totR = anchorRet[i] / (fromOpen && anchorOpen!=null ? anchorOpen : anchorRet[i-1]) - 1;
       if (p.jepqRouteIncome) {
         const opening = hold.jepq;
         const priceR = totR - dailyYield; hold.jepq *= (1 + priceR);
-        const income = dailyYield * opening; yrInc += income; buyAsset("tqqq", income);
+        const income = dailyYield * opening; yrInc += income;
+        if(income>0){
+          const fee=income*bps;
+          sweepCount++; sweepCost+=fee; costSum+=fee; turnoverSum+=income/V;
+          buyAsset("tqqq",income-fee);
+        }
       } else {
         const pre = hold.jepq; hold.jepq *= (1 + totR);
-        const income = dailyYield * pre; yrInc += income; basis.jepq += income;
+        const income = dailyYield * pre; yrInc += income;
+        hold.jepq-=income;buyAsset('jepq',income);
       }
       if (dailyFee > 0) { hold.tqqq *= (1 - dailyFee); hold.sqqq *= (1 - dailyFee); hold.jepq *= (1 - dailyFee); hold.tlt *= (1 - dailyFee); hold.bil *= (1 - dailyFee); }
       V = total();
@@ -379,6 +404,7 @@
     rebalEvents.push({ date: data.dates[i0], ...tw }); hHist.push({ date: data.dates[i0], h: tw.h });
 
     for (let i = i0 + 1; i <= i1; i++) {
+      tradeDay=data.dates[i];
       if (sameClose) { grow(i); if (late) nearClose(i); else maybeRebalance(i, i); }
       else if (hasOpen) { overnight(i); maybeRebalance(i, i - 1); grow(i, true); }
       else { maybeRebalance(i, i - 1); grow(i); }
@@ -409,7 +435,7 @@
       dates, equity, equityAT, wHist, hHist, rebalEvents, ind, i0, i1, anchorFallbackDays, anchorKey: p.anchorKey || "jepq",
       tax: { on: taxOn, total: totTax, stGains: totST, ltGains: totLT, income: totInc,
              afterTaxFinal: equityAT[equityAT.length - 1], pctShortTerm: (totST + totLT) > 0 ? totST / (totST + totLT) : 0 },
-      stats: { evaluations, rebalCount, turnoverSum, costSum, avgSqqq: sqqqExpSum / days, avgTlt: tltExpSum / days, avgBil: bilExpSum / days,
+      stats: { sweepCount, sweepCost, evaluations, rebalCount, turnoverSum, costSum, avgSqqq: sqqqExpSum / days, avgTlt: tltExpSum / days, avgBil: bilExpSum / days,
                pctHedged: hedgedDays / days, vetoDays, safetyDays, whipDays }
     };
   }
@@ -425,7 +451,7 @@
   }
   // after-tax buy&hold: value if liquidated at each point. Single lot bought at the start
   // (cost basis = eq[0]); gain-to-date taxed short-term while held < 1yr, long-term after.
-  function benchmarkLong(start, end) { return Date.parse(end) - Date.parse(start) >= 365.25 * 864e5; }
+  function benchmarkLong(start, end) { return end > String(+start.slice(0,4)+1)+start.slice(4); }
   function benchmarkShortShare(eq, dates) {
     return eq.at(-1) > eq[0] ? (benchmarkLong(dates[0], dates.at(-1)) ? 0 : 1) : null;
   }
@@ -451,7 +477,7 @@
   // "tax owed so far" series (points: [{date, cum}]) for an after-tax equity line.
   function fifoTax(fills, opts = {}) {
     const rS = (opts.stRate != null ? opts.stRate : 35) / 100, rL = (opts.ltRate != null ? opts.ltRate : 15) / 100, rI = (opts.incomeRate != null ? opts.incomeRate : 35) / 100;
-    const day = t => String(t).slice(0, 10), plusYear = d => (+d.slice(0, 4) + 1) + d.slice(4);
+    const day = t => String(t).slice(0, 10);
     const lots = {}, evs = [];
     let unmatched = 0;
     const sorted = (fills || []).slice().sort((a, b) => String(a.time).localeCompare(String(b.time)));
@@ -463,7 +489,7 @@
       let left = q, s = 0, l = 0;
       while (left > 1e-9 && L.length) {
         const lot = L[0], take = Math.min(left, lot.qty), g = (px - lot.price) * take;
-        if (d > plusYear(lot.date)) l += g; else s += g;
+        if (benchmarkLong(lot.date,d)) l += g; else s += g;
         lot.qty -= take; left -= take; if (lot.qty <= 1e-9) L.shift();
       }
       if (left > 1e-6) unmatched += left * px;   // sold more than the recorded buys (fills before the window)

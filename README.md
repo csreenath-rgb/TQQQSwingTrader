@@ -1,5 +1,14 @@
 # Leveraged Rotation Strategy — Backtest Dashboard & Live Alerts
 
+## Follow-up to the review of da97f85
+
+1. Recovery keeps replacement tickets under read-only observation, checks quick fills up to twice and pages through outstanding sessions. An unfinished plan after close remains frozen for review. No new order is authorized by a dashboard read.
+2. The Worker uses the same full price history as the dashboard, appending only newer bars on the established price scale. The full dataset is required. Invalid ranges, stale live quotes and missing calendar sessions block affected calculations. A closed-market preview uses the latest verified completed session.
+3. Paper comparisons use closing equity from the first eligible session as the baseline. Incomplete fills, unmatched opening lots and missing dividend evidence suppress tax estimates. Use **Publish selected alerts** to reconcile local selections after adding, removing or editing versions. No subscription is silently changed by a version edit.
+4. Modeled income purchases include turnover and fees and appear separately from rebalances. They are a backtest assumption. Strategy and paper lots use first-in, first-out accounting. All holding periods switch to long-term only after the calendar anniversary.
+
+Run `node --test test/reliability.test.mjs test/recovery.test.mjs` for the regression scenarios. Tests use local account fixtures and never submit broker orders.
+
 ## Reliability update · 28 December 2026
 
 1. Refresh and signal checks verify completed trading sessions against exchange calendars. Recovery rechecks broker activity between submissions and continues monitoring outstanding tickets in review mode with submissions frozen.
@@ -118,7 +127,7 @@ during market hours). It's a no-op unless you add repo secrets **`PAPER_WORKER_U
 Dividend-adjusted daily closes from Yahoo Finance. Anchor funds launched at different times
 (JEPQ 2022, JEPI 2020, QYLD 2013, SCHD 2011; BIL & ADX predate 2010); before a fund's launch
 its return is a **calibrated proxy** (R² ≈ 0.75–0.93), marked on the charts. Taxes use
-average-cost basis, yearly payment, no wash-sale rule — an approximation, **not tax advice**.
+first-in, first-out lots, yearly payment, no wash-sale rule — an approximation, **not tax advice**.
 
 ## Disclaimer
 
@@ -173,7 +182,7 @@ The Worker stores the session reservation and original plan in one D1 transactio
 
 After all sales fill, recovery checks account quantities against recorded fills and recalculates outstanding purchases at current values, capped at available cash. Partial purchases are monitored. The Worker keeps the original target and checks residual drift before reporting completion. A change to the active strategy, an unrelated order, a rejection or three unsuccessful broker checks stops recovery for review. Alert-only saves retain the execution revision. Once the market closes, the Worker may reconcile recorded fills but cannot submit new orders for that session. Check the broker before making corrections. Older log entries without a saved plan cannot initiate purchases.
 
-Existing weekday triggers check active plans at 13:00 and 13:15 UTC, every five minutes from 16:00 through 20:55 UTC, and at 21:15 and 21:45 UTC. Opening fills can wait until 16:00 UTC. Recovery runs independently of browser sessions. The dashboard refreshes the tracker every minute when visible and connected. Dashboard reads and previews cannot resume a plan. Status changes enter the email and Telegram queue with separate delivery receipts.
+Weekday triggers check active plans every five minutes from 13:00 through 20:55 UTC and at 21:15 and 21:45 UTC. The additional morning checks only advance existing reservations. Recovery runs independently of browser sessions. The dashboard refreshes the tracker every minute when visible and connected. Dashboard reads and previews cannot resume a plan. Status changes enter the email and Telegram queue with separate delivery receipts.
 
 Run `node --test test/recovery.test.mjs` for the isolated broker, concurrency and browser scenarios.
 

@@ -51,6 +51,7 @@ export function buildSeries(T, V, today, Q) {
     let close = T.close[d], fill = false;
     if (close != null && adj) ratio = close / adj; else { close = adj * (ratio || 1); fill = true; }
     const high = T.high[d] != null ? T.high[d] : (fill = true, close), low = T.low[d] != null ? T.low[d] : (fill = true, close);
+    if(!fill && (low>close||high<close))throw Error("Invalid TQQQ range on "+d);
     let vixFilled = false;
     if (V.adj[d] != null) vix = V.adj[d]; else if (vix != null) { vixFilled = true; fill = true; } else continue;   // no VIX yet
     if (Q) { if (Q.adj[d] != null) qqq = Q.adj[d]; else fill = true; out.qqq.push(Q.adj[d] == null && d === all[all.length - 1] ? null : qqq); }
@@ -83,6 +84,21 @@ export function validateSessions(series,calendar,last) {
   if(bad||observed.length!==required.length||repaired)
     throw Error("Missing, unexpected or repaired market session "+(bad||repaired||observed.at(-1)));
 }
+// Use exactly the dashboard's recursive history. Only append newer observations,
+// translated to its adjusted-price and split-adjusted OHLC scales.
+export function extendHistory(base, fresh) {
+  const last=base.dates.at(-1), j=fresh.dates.indexOf(last);
+  if(j<0)throw Error("No common signal session");
+  if(j===fresh.dates.length-1)return base;
+  const out={dates:base.dates.concat(fresh.dates.slice(j+1))};
+  for(const k of ["tqqq","tqqq_close","tqqq_high","tqqq_low","vix","qqq"]){
+    if(k==="qqq"&&!fresh.qqq)continue;
+    const ref=k.startsWith("tqqq_")?"tqqq_close":k;
+    const scale=k==="vix"?1:base[ref].at(-1)/fresh[ref][j];
+    out[k]=base[k].concat(fresh[k].slice(j+1).map(x=>Math.round(x*scale*1e6)/1e6));
+  }
+  return out;
+}
 export function computeTarget(series, p) {
   const n=series.dates.length;
   const windows=[p.smaWindow,p.volWindow,p.rsiWindow,p.adxWindow??14,p.erWindow??10];
@@ -92,6 +108,8 @@ export function computeTarget(series, p) {
     const values=series[key];
     if(values?.length!==n||values.some(x=>!Number.isFinite(x)||x<=0))throw Error("Invalid signal data for "+key);
   }
+  if(p.smaWindow>250||series.tqqq_close.some((x,i)=>series.tqqq_low[i]>x||x>series.tqqq_high[i]))
+    throw Error("Invalid signal window or price range");
   const ind = E.signalIndicators(series, p);
   const required=[ind.sma,ind.vol,ind.rsi];
   if(p.whipsaw&&p.whipsawDetector!=="er")required.push(ind.adx);
@@ -122,9 +140,11 @@ export function closeWindow(clock, nowMs, lo = 9, hi = 20) {
 export const isSameDay = p => (p && p.executeTiming) === "sameClose";
 
 // Intraday: make today's bar use the freshest live price (Yahoo meta.regularMarketPrice) as a provisional close,
-// expressed on the series' adjusted basis (adj/close ratio of the previous session), with high/low widened to it.
+// using today's adjustment factor when available, with high/low widened to it.
 export function patchToday(X, meta, today, prev) {
   const m = meta || {};
+  const ratio=X.adj[today]>0&&X.close[today]>0?X.adj[today]/X.close[today]:1;
+  if(X.close[today]!=null&&(X.low[today]>X.close[today]||X.high[today]<X.close[today]))throw Error('Invalid intraday price range');
   if (m.regularMarketPrice != null && m.regularMarketTime && etDate(m.regularMarketTime * 1000) === today) {
     const px = +m.regularMarketPrice;
     X.close[today] = px;
@@ -132,8 +152,7 @@ export function patchToday(X, meta, today, prev) {
     X.low[today] = Math.min(X.low[today] != null ? X.low[today] : px, px);
   }
   if (X.close[today] != null) {
-    const r = (X.adj[prev] != null && X.close[prev]) ? X.adj[prev] / X.close[prev] : 1;
-    X.adj[today] = X.close[today] * r;
+    X.adj[today] = X.close[today] * ratio;
   }
   return X;
 }
