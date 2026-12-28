@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { planRebalance } from "../paper-worker/rebalance.mjs";
 let fails = 0; const ok = (n, c) => { console.log((c ? "PASS " : "FAIL ") + n); if (!c) fails++; };
 let p = planRebalance(100000, {}, [{ symbol: "TQQQ", weight: 0.55 }, { symbol: "SQQQ", weight: 0.15 }, { symbol: "JEPQ", weight: 0.30 }]);
@@ -71,6 +72,18 @@ ok("a bar with missing close/high/low/VIX is repaired, not dropped", s2.dates.jo
 ok("repaired close uses the last close/adjusted ratio; VIX carried forward", s2.tqqq_close[2] === 98 && s2.tqqq_high[2] === 98 && s2.vix[2] === 21 && !s2.lastVixFilled);
 const s3 = S.buildSeries(T2, { adj: { "2026-12-18": 20, "2026-12-21": 21 } }, "2026-12-24");
 ok("a carried-forward VIX on the latest bar is flagged (caller refuses to trade)", s3.lastVixFilled === true);
+
+// ---- trend buffer / short only in bear markets on the Worker ----
+const Q2 = { adj: { "2026-12-18": 600, "2026-12-22": 590, "2026-12-23": 595 } };
+ok("QQQ: a gap is carried forward, the latest price is used", S.buildSeries(T2, V2, "2026-12-24", Q2).qqq.join() === "600,600,590,595");
+ok("QQQ: a missing latest price stays empty", S.buildSeries(T2, V2, "2026-12-24", { adj: { "2026-12-18": 600 } }).qqq.at(-1) === null);
+const full2 = JSON.parse(fs.readFileSync(new URL("../data/strategy_data.json", import.meta.url))), E2 = globalThis.Engine;
+const tail = S.seriesFromDataset(Object.fromEntries(["dates", "tqqq", "tqqq_high", "tqqq_low", "tqqq_close", "vix", "qqq"].map(k => [k, full2[k].slice(-620)])), "9999");
+const np = { ...S.ENGINE_DEFAULTS, smaWindow: 20, trendBuffer: 5, bearShortOnly: true }, wT = S.computeTarget(tail, np), bT = E2.targetWeights(full2.dates.length - 1, E2.signalIndicators(full2, np), full2, np);
+ok("Worker target with both new settings == dashboard target", ["tqqq", "sqqq", "tlt", "bil", "jepq"].every(k => Math.abs(wT[k] - bT[k]) < 1e-9));
+let refused = false; try { S.computeTarget({ ...tail, qqq: tail.qqq.map((x, i, a) => i === a.length - 1 ? null : x) }, np); } catch (e) { refused = /qqq/.test(e.message); }
+ok("bear-only refuses to act without a current QQQ price", refused);
+ok("BIL hedge becomes a BIL order target", S.toTargets({ tqqq: 0.5, sqqq: 0, tlt: 0, bil: 0.35, jepq: 0.15 }, "jepq").map(x => x.symbol).join() === "TQQQ,BIL,JEPQ");
 
 console.log("\n" + (fails ? fails + " FAILURES" : "ALL PAPER TESTS PASSED"));
 process.exit(fails ? 1 : 0);

@@ -59,7 +59,7 @@ async function verifyRecent(env, list) {
 // Price history: Yahoo first (TQQQ OHLC + VIX), then the dashboard's compact dataset as a fallback.
 // Only sessions before `cutoff` are used, and the series must end exactly on `expectedLast` — never stale data.
 async function yahooJSON(ticker) {
-  const p2 = Math.floor(Date.now() / 1000), p1 = p2 - 420 * 86400;
+  const p2 = Math.floor(Date.now() / 1000), p1 = p2 - 900 * 86400;   // about 620 sessions: the trend buffer needs a long run-up to settle
   let last = "";
   for (const host of ["query1", "query2"]) {
     try {
@@ -77,7 +77,8 @@ async function loadSeries(env, cutoff, expectedLast, strategies) {
   }
   const notes = [];
   try {
-    const s = buildSeries(parseYahoo(await yahooJSON("TQQQ")), parseYahoo(await yahooJSON("^VIX")), cutoff);
+    const Q = strategies.some(p => p.bearShortOnly) ? parseYahoo(await yahooJSON("QQQ")) : null;
+    const s = buildSeries(parseYahoo(await yahooJSON("TQQQ")), parseYahoo(await yahooJSON("^VIX")), cutoff, Q);
     if (s.dates.length > 150 && s.dates[s.dates.length - 1] === expectedLast && !s.lastVixFilled) return ready(s,"yahoo");
     notes.push("yahoo ends " + s.dates[s.dates.length - 1]);
   } catch (e) { notes.push(String(e.message || e)); }
@@ -175,16 +176,17 @@ export async function autoRebalance(env, opts = {}) {
 // Only acts when the active strategy is set to "sameClose" (cheap exit otherwise, no API calls). Uses today's
 // live price as the provisional close (must be <= 20 min old), the same signal/cadence/band rules as the
 // backtest's same-day mode, and market orders that fill immediately. Fires on several ticks; trades once.
-async function loadSeriesIntraday(env, today, prev, nowMs) {
-  const tj = await yahooJSON("TQQQ"), vj = await yahooJSON("^VIX");
+async function loadSeriesIntraday(env, today, prev, nowMs, p) {
+  const tj = await yahooJSON("TQQQ"), vj = await yahooJSON("^VIX"), qj = p.bearShortOnly ? await yahooJSON("QQQ") : null;
   const T = patchToday(parseYahoo(tj), tj.chart.result[0].meta, today, prev);
   const V = patchToday(parseYahoo(vj), vj.chart.result[0].meta, today, prev);
-  const s = buildSeries(T, V, today + "~");
+  const Q = qj && patchToday(parseYahoo(qj), qj.chart.result[0].meta, today, prev);
+  const s = buildSeries(T, V, today + "~", Q);
   const n = s.dates.length;
   if (n < 150 || s.dates[n - 1] !== today || s.dates[n - 2] !== prev) throw new Error("Intraday series incomplete (ends " + s.dates[n - 1] + ", expected " + prev + " then " + today + ")");
   if (s.lastVixFilled) throw new Error("No live VIX value for today — not trading on a stale VIX");
   if (s.filled) console.log("[closeRebalance] repaired " + s.filled + " Yahoo bar(s) with missing fields");
-  for (const [name,quote] of [["TQQQ",tj],["VIX",vj]]) {
+  for (const [name,quote] of [["TQQQ",tj],["VIX",vj],...(qj?[["QQQ",qj]]:[])]) {
     const stamp=Number(quote.chart.result[0].meta?.regularMarketTime)*1000;
     if(!Number.isFinite(stamp)||etDate(stamp)!==today||stamp>nowMs+60000||nowMs-stamp>1200000)
       throw Error("Missing or stale "+name+" quote");
@@ -215,10 +217,10 @@ export async function closeRebalance(env, opts = {}) {
     const prev = days.filter(d => d < today).pop();
     const p = { ...ENGINE_DEFAULTS, ...act.params };
     let s;
-    try { s = await loadSeriesIntraday(env, today, prev, now.getTime()); }
+    try { s = await loadSeriesIntraday(env, today, prev, now.getTime(), p); }
     catch (e) {
       if (!entry.dry) throw e;   // previews outside market hours fall back to the last completed close
-      s = { ...buildSeries(parseYahoo(await yahooJSON("TQQQ")), parseYahoo(await yahooJSON("^VIX")), today + "~"), source: "last close (market not in session — the live run uses the price ~15 min before the close)" };
+      s = { ...buildSeries(parseYahoo(await yahooJSON("TQQQ")), parseYahoo(await yahooJSON("^VIX")), today + "~", p.bearShortOnly ? parseYahoo(await yahooJSON("QQQ")) : null), source: "last close (market not in session — the live run uses the price ~15 min before the close)" };
     }
     entry.signalDate = s.source === "yahoo-intraday" ? today + " (live, ~" + entry.minutesToClose + " min before close)" : s.dates[s.dates.length - 1];
     entry.source = s.source;
@@ -249,11 +251,11 @@ export async function closeRebalance(env, opts = {}) {
 // Mirrors alerts/check_signal.py: per alert strategy, alert only when its target moves by more than its band
 // (signal mode) or 0.5% (other modes); "settings changed" note when the alert selection changes.
 const stateLabel = h => h <= 0.001 ? "Bull Run" : h < 0.35 ? "Weakness" : h < 0.55 ? "Bear Entry" : h < 0.85 ? "Full Crash" : "Panic";
-const pctw = (w, alab) => [["TQQQ", w.tqqq], ["SQQQ", w.sqqq], ["TLT", w.tlt], [alab, w.jepq]].filter(x => x[1] > 0.001).map(x => x[0] + " " + Math.round(x[1] * 100) + "%").join(" | ");
+const pctw = (w, alab) => [["TQQQ", w.tqqq], ["SQQQ", w.sqqq], ["TLT", w.tlt], ["BIL", w.bil], [alab, w.jepq]].filter(x => x[1] > 0.001).map(x => x[0] + " " + Math.round(x[1] * 100) + "%").join(" | ");
 function breakdown(tw, p) {
   const f = (v, d) => v == null ? "?" : (+v).toFixed(d);
-  return `trend ${(tw.sma != null && tw.price < tw.sma) ? "BELOW" : "above"} ${p.smaWindow}d SMA · vol ${f(tw.vol, 0)}% · RSI ${f(tw.rsi, 0)} · ADX ${f(tw.adx, 0)} · ER ${f(tw.er, 2)} · VIX ${f(tw.vix, 0)}`
-    + (tw.whip ? " · WHIPSAW→TLT" : "") + (tw.safety ? " · VIX-safety→TLT" : "") + (tw.vetoed ? " · OVERSOLD-VETO" : "");
+  return `trend ${tw.below ? "BELOW" : "above"} ${p.smaWindow}d SMA${p.trendBuffer > 0 ? " (" + p.trendBuffer + "% buffer)" : ""} · vol ${f(tw.vol, 0)}% · RSI ${f(tw.rsi, 0)} · ADX ${f(tw.adx, 0)} · ER ${f(tw.er, 2)} · VIX ${f(tw.vix, 0)}`
+    + (tw.whip ? " · WHIPSAW→TLT" : "") + (tw.safety ? " · VIX-safety→TLT" : "") + (tw.cashHedge ? " · QQQ above 200d→hedge in T-bills" : "") + (tw.vetoed ? " · OVERSOLD-VETO" : "");
 }
 function cadenceText(p) {
   if (isSameDay(p)) return "Closing target only. The earlier near-close decision uses provisional prices and actual holdings. Check the run log for execution.";
@@ -303,7 +305,7 @@ export async function signalAlerts(env, opts = {}) {
     for (const x of list) {
       const p = { ...ENGINE_DEFAULTS, ...x.params }, alab = String(p.anchorKey || "jepq").toUpperCase();
       const tw = computeTarget(s, p);
-      const tgt = {tqqq:tw.tqqq,sqqq:tw.sqqq,jepq:tw.jepq,tlt:tw.tlt};
+      const tgt = {tqqq:tw.tqqq,sqqq:tw.sqqq,jepq:tw.jepq,tlt:tw.tlt,bil:tw.bil};
       const prev = st.strategies[x.name], pt = (prev && prev.target) || {};
       const {drift,threshold:thr,changed} = globalThis.Engine.targetChange(pt,tgt,p);
       const head = tw.whip ? "Whipsaw → TLT" : stateLabel(tw.h), bd = breakdown(tw, p);

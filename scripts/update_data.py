@@ -87,9 +87,9 @@ def reconcile(d, T, V, SQ, TL, QQ, ANC):
     d["meta"].update(end=sessions[-1],n=len(d["dates"]),fetched=dt.date.today().isoformat(),
                      quality={"from":ref,"through":sessions[-1],"synthetic":0})
 
-def write_tail(d, rows=320):
+def write_tail(d, rows=620):
     """Compact recent-history file the Cloudflare Worker uses as a fallback signal source (small = cheap to parse)."""
-    keys = ("dates", "tqqq", "tqqq_high", "tqqq_low", "tqqq_close", "vix")
+    keys = ("dates", "tqqq", "tqqq_high", "tqqq_low", "tqqq_close", "vix", "qqq")
     tail = {k: d[k][-rows:] for k in keys}
     tail["end"] = d["dates"][-1]
     json.dump(tail, open(os.path.join(os.path.dirname(DATA), "signal_tail.json"), "w"), separators=(",", ":"))

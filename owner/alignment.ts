@@ -7,6 +7,8 @@ const config = z.object({
   alertStrategies: z.array(strategy).optional()
 });
 
+// Settings added after some strategies were saved: a missing value means the default.
+const added = { trendBuffer: 0, bearShortOnly: false, closeFill: "realistic" };
 export function alignment(input: unknown) {
   const parsed = config.safeParse(input);
   if (!parsed.success) return { level: "unknown", text: "Cannot verify alerts. Check the Worker configuration." };
@@ -16,8 +18,8 @@ export function alignment(input: unknown) {
   // The scheduler follows the active paper strategy when no explicit alerts are enabled.
   if (!alerts.length) return { level: "ok", text: "Alerts follow the paper strategy by default · " + active.name };
   const sameName = alerts.find(item => item.name === active.name);
-  const differences = sameName ? (Object.keys(active.params) as (keyof typeof active.params)[])
-    .filter(k => JSON.stringify(active.params[k]) !== JSON.stringify(sameName.params[k])) : [];
+  const differences = sameName ? (Object.keys({ ...added, ...active.params }) as (keyof typeof active.params)[])
+    .filter(k => JSON.stringify({ ...added, ...active.params }[k]) !== JSON.stringify({ ...added, ...sameName.params }[k])) : [];
   if (!sameName || differences.length || alerts.length !== 1) {
     const detail = differences.length ? " Different settings: " + differences.join(", ") + "." : "";
     return { level: "warning", text: "Alert mismatch · Paper: " + active.name + " · Live alerts: " +

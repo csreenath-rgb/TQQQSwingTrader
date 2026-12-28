@@ -19,6 +19,12 @@ test("Worker fails closed and dispatches only validated data", async t => {
   assert.equal(await dispatch(post(payload),{ACCESS_TOKEN:"different"}),403);
   assert.equal(await dispatch(post({...payload,path:"other"}),env),400);
   assert.equal(await dispatch(post({...payload,versions:[{...seed[0],name:"<bad>"}]}),env),400);
+  assert.equal(await dispatch(post({...payload,versions:[{...seed[0],params:{...seed[0].params,trendBuffer:"5"}}]}),env),400);
+  const align = buildSync({entryPoints:["owner/alignment.ts"],bundle:true,format:"esm",write:false}).outputFiles[0].text;
+  const {alignment} = await import("data:text/javascript;base64," + Buffer.from(align).toString("base64"));
+  const bare = {name:"A",params:seed[0].params}, added = x => ({name:"A",params:{...bare.params,trendBuffer:0,bearShortOnly:false,closeFill:"realistic",...x}});
+  assert.equal(alignment({activeStrategy:bare,alertStrategies:[added()]}).level,"ok");
+  assert.match(alignment({activeStrategy:bare,alertStrategies:[added({trendBuffer:5})]}).text,/trendBuffer/);
   const stub = t.mock.method(globalThis,"fetch",async () => new Response(null,{status:204}));
   assert.equal(await dispatch(post(payload),env),202);
   const [url,options] = stub.mock.calls[0].arguments;

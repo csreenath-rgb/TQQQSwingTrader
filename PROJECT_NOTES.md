@@ -41,6 +41,13 @@ and trades on Alpaca **paper** money.
   TQQQ = engine·(1−sFrac), SQQQ = engine·sFrac, anchor = 1−engine.
 - VIX safety: if `safetySwitch` and VIX>vixThresh → SQQQ sleeve → TLT.
 - Whipsaw filter: if `whipsaw` and (ADX<adxThresh and/or ER<erThresh, per `whipsawDetector`) → whole engine → TLT.
+- Trend buffer (Dec 2026, `trendBuffer` %, default 0 = off, max 8): the "price below its average" flag flips only when
+  TQQQ is more than that far past the average on the other side. The Worker stores no state: it rebuilds the flag from
+  about 620 sessions of history (`yahooJSON` 900 calendar days, `signal_tail.json` 620 rows). Tested equal to full history.
+- Short only in bear markets (Dec 2026, `bearShortOnly`, default off): SQQQ is held only while QQQ is below its 200-day
+  average; otherwise that share goes to T-bills (BIL). Takes precedence over the VIX switch; the whipsaw filter still
+  comes first. The Worker then also needs a live QQQ price and refuses to trade without one
+  (the fallback `signal_tail.json` gains QQQ at the first data refresh after this change).
 - Rebalance modes: weekly / monthly / daily / **signal**. Signal mode trades only when total weight
   drift > `rebalanceBand`%. **This band is now honored live too** (was a backtest-only bug).
 - Tax model (after-tax view, taxable account): the **strategy** realizes short/long-term gains on each
@@ -80,8 +87,24 @@ and trades on Alpaca **paper** money.
   unless the active strategy is same-day; otherwise acts once when Alpaca's clock says the close is 10–20 min away
   (DST + half-days handled), uses today's live price (≤20 min old, else no trade) as the provisional close via
   `patchToday`, same cadence/band rules as the backtest's same-day mode, market orders that fill immediately.
-  The morning job skips same-day strategies (no double trade). Residual gap: the backtest's same-day mode fills at
-  the exact close; live fills ~15 min earlier. Alerts run at `15,45 21` UTC (retry at :45 reports errors).
+  The morning job skips same-day strategies (no double trade). The backtest models the
+  ~15 min gap with `closeFill` (next bullet). Alerts run at `15,45 21` UTC (retry at :45 reports errors).
+- Near-close fills in the backtest (Dec 2026, `closeFill`: "realistic" = dashboard default, "exact" = old behaviour; also
+  what the engine does if the setting is absent). Daily data has no 3:45 PM price, so the last ~20 minutes are simulated:
+  the signal is computed and filled at close/(1+move), then the new holdings earn the move. 15 seeded runs; the chart
+  shows the one with the median ending value and the note under it gives the range. Size of the move = 19% of the trailing
+  20-day daily standard deviation, fat-tailed (Student t, 5 degrees of freedom), uncorrelated with the day so far.
+  Calibration on Yahoo TQQQ bars: hourly 15:30->close, 722 sessions Jan 2024-Dec 2026, ratio 0.237 (scaled by
+  sqrt(20/30) = 0.19), kurtosis 10; 5-minute 15:40->close, 58 sessions Oct-Dec 2026, ratio 0.161. Simplifications:
+  VIX and ADX stay end-of-day, the anchor/TLT/BIL earn the full day before the trade, QQQ moves one third of TQQQ.
+  The Paper panel overlay keeps "exact" (a single simulated path over a few weeks is noise).
+- Backtest of the active strategy 2011-Dec 24 2026, pretax, realistic fills unless stated (yearly return / Sharpe / worst
+  drop / QQQ up-down capture / trades per year): exact close 42.5% / 1.09 / -35% / 118-100 / 47; current 38.2% / 1.02 /
+  -39% / 116-101 / 47 (15 runs: 32.9-42.4%); 5% buffer 41.6% / 1.06 / -37% / 121-104 / 29 (38.4-43.8%); bear-only shorts
+  44.4% / 1.07 / -38% / 159-146 / 47; both 44.8% / 1.06 / -36% / 160-147 / 29. The buffer lost to the current rules in
+  2014-16 and 2017-19; bear-only shorts mostly add market exposure (beta 0.78 -> 1.21). Earlier research quoted 35.5% for
+  the current strategy: it used a larger move (0.226) and an artificial end-of-day reversal, so it was too pessimistic.
+- Plan: both new settings stay off for the live paper strategy; save variants as extra versions, compare for 2-3 months.
 - Source of truth for the active strategy is the Worker (`/config` → activeStrategy): the dashboard opens on it
   (unless a "Default on open" is chosen) and the manual Rebalance button follows it.
 
@@ -109,13 +132,14 @@ and trades on Alpaca **paper** money.
 
 ## Backtest ↔ live parity guarantee
 Two implementations are kept identical: `engine.js` (backtest) and `check_signal.py` (live).
-`test/test_parity.js` (in `npm test` and CI) drives BOTH with identical inputs — 16 target-logic cases
-(every trigger) plus all 5 indicators over ~1,500 real bars — and fails on any divergence
+`test/test_parity.js` (in `npm test` and CI) drives BOTH with identical inputs — 21 target-logic cases
+(every trigger), the buffered trend state, 60 full evaluations with both new settings, plus all 5 indicators over ~1,500 real bars — and fails on any divergence
 (worst observed delta 1.4e-14). Run: `npm test` or `npm run test:parity` (needs python3; skips cleanly if absent).
 
 ## Deploy runbook
 1. `npm test` → expect ALL ENGINE / UI / PAPER / PARITY TESTS PASSED.
 2. Worker (after any `paper-worker/*` change): `cd paper-worker && wrangler deploy`.
+   Deploy the Worker BEFORE saving strategies from a dashboard that has new settings: the old Worker rejects unknown ones.
    One-time KV: `wrangler kv namespace create CONFIG` → put the id in `wrangler.toml` → deploy.
 3. Dashboard + scripts + workflows: `git add -A && git commit -m "..." && git pull --rebase origin main && git push`.
    CI re-tests and republishes Pages. (`alerts.yml` commits `alerts/state.json` each run, so pushes

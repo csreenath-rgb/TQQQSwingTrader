@@ -21,6 +21,7 @@
   function computeIndicators(prices, smaWindow, rsiWindow, volWindow) {
     const n = prices.length;
     const sma = new Array(n).fill(null), rsi = new Array(n).fill(null), vol = new Array(n).fill(null);
+    const gains = new Array(n).fill(null), losses = new Array(n).fill(null);   // RSI running averages, reused by provisional()
     let run = 0;
     for (let i = 0; i < n; i++) {
       run += prices[i];
@@ -38,11 +39,12 @@
         avgLoss = (avgLoss * (rsiWindow - 1) + l) / rsiWindow;
         rsi[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
       }
+      if (i >= rsiWindow) { gains[i] = avgGain; losses[i] = avgLoss; }
     }
     const ret = new Array(n).fill(0);
     for (let i = 1; i < n; i++) ret[i] = prices[i] / prices[i - 1] - 1;
     for (let i = volWindow; i < n; i++) vol[i] = std(ret.slice(i - volWindow + 1, i + 1)) * Math.sqrt(252) * 100;
-    return { sma, rsi, vol };
+    return { sma, rsi, vol, gains, losses };
   }
 
   function computeADX(high, low, close, period) {
@@ -107,10 +109,40 @@
     }
   }
 
+  // Trend rule with an optional buffer: once price is on one side of its average, the state only flips when it
+  // closes more than `buffer` percent past the average on the other side. 0 = the plain price-below-average rule.
+  const isBelow = (price, sma, prev, buffer) => {
+    if (sma == null) return false;
+    if (!(buffer > 0) || prev == null) return price < sma;
+    return prev ? !(price > sma * (1 + buffer / 100)) : price < sma * (1 - buffer / 100);
+  };
+  function trendState(prices, sma, buffer) {
+    let prev = null;
+    return prices.map((x, i) => sma[i] == null ? null : (prev = isBelow(x, sma[i], prev, buffer)));
+  }
+  const BEAR_WINDOW = 200;   // "short only in bear markets": QQQ below its 200-day average
+  function movingAverage(prices, w) {
+    let run = 0;
+    return prices.map((x, i) => { run += x; if (i >= w) run -= prices[i - w]; return i >= w - 1 ? run / w : null; });
+  }
+  // Every indicator targetWeights needs, for the backtest and the live Worker alike.
+  function signalIndicators(data, p) {
+    const ind = computeIndicators(data.tqqq, p.smaWindow, p.rsiWindow, p.volWindow);
+    ind.adx = computeADX(data.tqqq_high, data.tqqq_low, data.tqqq_close, p.adxWindow || 14);
+    ind.er = computeER(data.tqqq, p.erWindow || 10);
+    ind.below = trendState(data.tqqq, ind.sma, p.trendBuffer);
+    if (p.bearShortOnly) {
+      ind.qqqSma = movingAverage(data.qqq, BEAR_WINDOW);
+      ind.bear = data.qqq.map((x, i) => ind.qqqSma[i] == null ? null : x < ind.qqqSma[i]);
+    }
+    return ind;
+  }
+
   function targetWeights(s, ind, data, p) {
     const price = data.tqqq[s], sma = ind.sma[s], rsi = ind.rsi[s], vol = ind.vol[s], vix = data.vix[s];
     const adx = ind.adx ? ind.adx[s] : null, er = ind.er ? ind.er[s] : null;
-    const trend = (sma != null && price < sma) ? p.wTrend : 0;
+    const below = ind.below ? !!ind.below[s] : (sma != null && price < sma);
+    const trend = below ? p.wTrend : 0;
     const volt = (vol != null && vol > p.volThresh) ? p.wVol : 0;
     let rsiTerm = 0;
     if (rsi != null) { if (rsi > p.rsiOverheat) rsiTerm = p.wRsiHot; else if (rsi < p.rsiOversold) rsiTerm = p.wRsiCold; }
@@ -119,12 +151,52 @@
     if (vetoed) h = 0;
     const engine = p.enginePct / 100, anchor = 1 - engine;
     const sFrac = lookupSqqqFrac(h, p.lookup);
-    let wT = engine * (1 - sFrac), wS = engine * sFrac, wJ = anchor, wTLT = 0;
+    let wT = engine * (1 - sFrac), wS = engine * sFrac, wJ = anchor, wTLT = 0, wB = 0;
     const whip = whipsawActive(adx, er, p);
-    let safety = false;
+    let safety = false, cashHedge = false;
     if (whip) { wTLT = engine; wT = 0; wS = 0; }
+    else if (p.bearShortOnly && !(ind.bear && ind.bear[s])) {   // QQQ above its 200-day average: hedge in T-bills, never short
+      cashHedge = wS > 0;
+      if (p.anchorKey === "bil") wJ += wS; else wB = wS;
+      wS = 0;
+    }
     else { safety = p.safetySwitch && vix != null && vix > p.vixThresh; if (safety) { wTLT = wS; wS = 0; } }
-    return { tqqq: wT, sqqq: wS, jepq: wJ, tlt: wTLT, anchorW: wJ, h, rsi, vol, vix, adx, er, price, sma, vetoed, safety, whip, sFrac };
+    return { tqqq: wT, sqqq: wS, jepq: wJ, tlt: wTLT, bil: wB, anchorW: anchor, h, rsi, vol, vix, adx, er, price, sma, vetoed, safety, whip, cashHedge, below, sFrac };
+  }
+
+  // Same-day trades are decided and filled about 15 minutes before the close, so the last leg of the day is unknown.
+  // With daily bars that leg has to be simulated: LATE is its size as a share of a normal day's move, measured on
+  // TQQQ bars (hourly Jan 2024-Dec 2026 and 5-minute Oct-Dec 2026; see PROJECT_NOTES.md).
+  const LATE = 0.19, LATE_PATHS = 15;
+  // Reproducible fat-tailed draw (Student t, 5 degrees of freedom, unit variance) for one date and path. Seeding by
+  // date keeps past results unchanged when new sessions are added or the chart window moves.
+  function lateDraw(date, path) {
+    let x = Math.imul(+date.replace(/-/g, "") ^ Math.imul(path + 1, 0x9E3779B1), 0x85EBCA6B);
+    const uniform = () => { x = (x + 0x6D2B79F5) | 0; let t = Math.imul(x ^ (x >>> 15), 1 | x); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    let u, w;
+    do { u = 2 * uniform() - 1; const v = 2 * uniform() - 1; w = u * u + v * v; } while (w >= 1 || w === 0);
+    return u * Math.sqrt(3 * (Math.pow(w, -0.4) - 1) / w);
+  }
+  // TQQQ's move from the decision to the close, per session. The k*k*day term keeps it uncorrelated with the move up
+  // to the decision, as in the real bars; without it every trade would be charged a fictitious reversal.
+  function lateMoves(data, path) {
+    const px = data.tqqq, ret = px.map((x, i) => i ? x / px[i - 1] - 1 : 0);
+    return ret.map((day, i) => i < 21 ? 0 :
+      clip(LATE * LATE * day + LATE * Math.sqrt(1 - LATE * LATE) * std(ret.slice(i - 20, i)) * lateDraw(data.dates[i], path), -0.12, 0.12));
+  }
+  // Target as the Worker sees it: today's close replaced by the price before a late move of `e`. ADX and VIX stay at
+  // their end-of-day values (no intraday history for them).
+  function provisionalTarget(i, e, ind, data, p) {
+    const px = data.tqqq, price = px[i] / (1 + e), ch = price - px[i - 1], w = p.rsiWindow, ew = p.erWindow || 10;
+    const sma = ind.sma[i] + (price - px[i]) / p.smaWindow;
+    const g = (ind.gains[i - 1] * (w - 1) + Math.max(ch, 0)) / w, l = (ind.losses[i - 1] * (w - 1) + Math.max(-ch, 0)) / w;
+    const rets = []; for (let k = i - p.volWindow + 1; k < i; k++) rets.push(px[k] / px[k - 1] - 1);
+    rets.push(price / px[i - 1] - 1);
+    let path = Math.abs(ch); for (let k = i - ew + 1; k < i; k++) path += Math.abs(px[k] - px[k - 1]);
+    const one = { sma: [sma], rsi: [l === 0 ? 100 : 100 - 100 / (1 + g / l)], vol: [std(rets) * Math.sqrt(252) * 100],
+      adx: [ind.adx[i]], er: [path === 0 ? 0 : Math.abs(price - px[i - ew]) / path], below: [isBelow(price, sma, ind.below[i - 1], p.trendBuffer)] };
+    if (p.bearShortOnly) { const q = data.qqq[i] / (1 + e / 3); one.bear = [q < ind.qqqSma[i] + (q - data.qqq[i]) / BEAR_WINDOW]; }
+    return targetWeights(0, one, { tqqq: [price], vix: [data.vix[i]] }, p);
   }
 
   function weightDrift(actual, target) {
@@ -132,7 +204,7 @@
       .reduce((sum,key)=>sum+Math.abs((actual[key] ?? 0)-(target[key] ?? 0)),0);
   }
   function sleeveDrift(a,b) {
-    const pick = x => ({tqqq:x.tqqq,sqqq:x.sqqq,tlt:x.tlt,jepq:x.jepq});
+    const pick = x => ({tqqq:x.tqqq,sqqq:x.sqqq,tlt:x.tlt,jepq:x.jepq,bil:x.bil});
     return weightDrift(pick(a),pick(b));
   }
   function exceedsBand(drift, band) { return drift > band + 1e-10; }
@@ -147,12 +219,27 @@
     return data.jepq || (data.anchors && data.anchors.jepq);
   }
 
-  const warmup=p=>Math.max(p.smaWindow, p.rsiWindow, p.volWindow, 2 * (p.adxWindow || 14), p.erWindow || 10) + 1;
+  const warmup=p=>Math.max(p.smaWindow, p.rsiWindow, p.volWindow, 2 * (p.adxWindow || 14), p.erWindow || 10, p.bearShortOnly ? BEAR_WINDOW : 0) + 1;
+  // closeFill "realistic" (same-day strategies only) replays the window over LATE_PATHS simulated late moves and
+  // returns the run with the median ending value; `lateRange` holds the lowest and highest. Otherwise exact closes.
   function runBacktest(data, p) {
+    if (p.bearShortOnly && !(data.qqq && data.anchors && data.anchors.bil)) return { error: "Bear-market-only shorting needs QQQ and BIL prices." };
+    const ind = signalIndicators(data, p);
+    if (p.executeTiming !== "sameClose" || p.closeFill !== "realistic") return simulate(data, p, ind, null);
+    const runs = [];
+    for (let k = 0; k < LATE_PATHS; k++) { const r = simulate(data, p, ind, lateFor(data, k)); if (r.error) return r; runs.push(r); }
+    const end = r => r.equity[r.equity.length - 1];
+    runs.sort((a, b) => end(a) - end(b));
+    return { ...runs[LATE_PATHS >> 1], lateRange: { paths: LATE_PATHS, low: end(runs[0]), high: end(runs[LATE_PATHS - 1]) } };
+  }
+  const lateCache = new WeakMap();   // price series -> late moves per path (the dashboard re-runs on every edit)
+  function lateFor(data, k) {
+    if (!lateCache.has(data.tqqq)) lateCache.set(data.tqqq, []);
+    const c = lateCache.get(data.tqqq);
+    return c[k] && c[k].length === data.tqqq.length ? c[k] : (c[k] = lateMoves(data, k));
+  }
+  function simulate(data, p, ind, late) {
     const N = data.dates.length;
-    const ind = computeIndicators(data.tqqq, p.smaWindow, p.rsiWindow, p.volWindow);
-    ind.adx = computeADX(data.tqqq_high, data.tqqq_low, data.tqqq_close, p.adxWindow || 14);
-    ind.er = computeER(data.tqqq, p.erWindow || 10);
     const anchorSeries = anchorSeriesFor(data, p.anchorKey || "jepq");
     const anchorYield = (p.anchorYield != null ? p.anchorYield : p.jepqYield) || 0;
     const lag = p.executeTiming === 'sameClose' ? 0 : 1;
@@ -176,16 +263,16 @@
 
     const dates = [], equity = [], wHist = [], hHist = [], rebalEvents = [];
     let rebalCount = 0, turnoverSum = 0, costSum = 0;
-    let sqqqExpSum = 0, tltExpSum = 0, hedgedDays = 0, vetoDays = 0, safetyDays = 0, whipDays = 0;
+    let sqqqExpSum = 0, tltExpSum = 0, bilExpSum = 0, hedgedDays = 0, vetoDays = 0, safetyDays = 0, whipDays = 0;
 
-    const ASSETS = ["tqqq", "sqqq", "jepq", "tlt"];
-    const basis = { tqqq: 0, sqqq: 0, jepq: 0, tlt: 0 }, age = { tqqq: 0, sqqq: 0, jepq: 0, tlt: 0 };
+    const ASSETS = ["tqqq", "sqqq", "jepq", "tlt", "bil"];
+    const basis = { tqqq: 0, sqqq: 0, jepq: 0, tlt: 0, bil: 0 }, age = { tqqq: 0, sqqq: 0, jepq: 0, tlt: 0, bil: 0 };
     let yrST = 0, yrLT = 0, yrInc = 0, stCarry = 0, ltCarry = 0, totTax = 0, totST = 0, totLT = 0, totInc = 0;
     const yearTax = {}, yearEndV = {};
 
     let V = p.initialCapital;
     let tw = targetWeights(Math.max(0, i0 - lag), ind, data, p);
-    let hold = { tqqq: V * tw.tqqq, sqqq: V * tw.sqqq, jepq: V * tw.jepq, tlt: V * tw.tlt };
+    let hold = { tqqq: V * tw.tqqq, sqqq: V * tw.sqqq, jepq: V * tw.jepq, tlt: V * tw.tlt, bil: V * tw.bil };
     for (const a of ASSETS) { basis[a] = hold[a]; age[a] = 0; }
     let ptr = i0;
 
@@ -196,9 +283,9 @@
       if(signal.safety)safetyDays++;
       if(signal.whip)whipDays++;
       dates.push(data.dates[ptr]); equity.push(V);
-      const wv = { tqqq: hold.tqqq / V, sqqq: hold.sqqq / V, jepq: hold.jepq / V, tlt: hold.tlt / V };
-      wHist.push(wv); sqqqExpSum += wv.sqqq; tltExpSum += wv.tlt;
-      if (wv.sqqq > 0.001 || wv.tlt > 0.001) hedgedDays++;
+      const wv = { tqqq: hold.tqqq / V, sqqq: hold.sqqq / V, jepq: hold.jepq / V, tlt: hold.tlt / V, bil: hold.bil / V };
+      wHist.push(wv); sqqqExpSum += wv.sqqq; tltExpSum += wv.tlt; bilExpSum += wv.bil;
+      if (wv.sqqq > 0.001 || wv.tlt > 0.001 || wv.bil > 0.001) hedgedDays++;
     }
     function buyAsset(a, amt) { const nv = hold[a] + amt; age[a] = nv > 1e-12 ? (hold[a] * age[a]) / nv : 0; basis[a] += amt; hold[a] = nv; }
     function sellAsset(a, amt) {
@@ -208,8 +295,8 @@
       basis[a] -= sb; hold[a] -= amt; if (hold[a] < 1e-9) hold[a] = 0;
     }
     function rebalanceTo(t, di) {
-      const cw = { tqqq: hold.tqqq / V, sqqq: hold.sqqq / V, jepq: hold.jepq / V, tlt: hold.tlt / V };
-      const turnover = Math.abs(t.tqqq - cw.tqqq) + Math.abs(t.sqqq - cw.sqqq) + Math.abs(t.jepq - cw.jepq) + Math.abs(t.tlt - cw.tlt);
+      const cw = { tqqq: hold.tqqq / V, sqqq: hold.sqqq / V, jepq: hold.jepq / V, tlt: hold.tlt / V, bil: hold.bil / V };
+      const turnover = Math.abs(t.tqqq - cw.tqqq) + Math.abs(t.sqqq - cw.sqqq) + Math.abs(t.jepq - cw.jepq) + Math.abs(t.tlt - cw.tlt) + Math.abs(t.bil - cw.bil);
       const cost = V * turnover * bps; V -= cost; turnoverSum += turnover; costSum += cost; rebalCount++;
       for (const a of ASSETS) { const target = V * t[a]; const d = target - hold[a]; if (d > 0) buyAsset(a, d); else if (d < 0) sellAsset(a, -d); }
       tw = t; rebalEvents.push({ date: data.dates[di], ...t }); hHist.push({ date: data.dates[di], h: t.h });
@@ -220,8 +307,8 @@
         (p.rebalance === "monthly" && monthOf(data.dates[i]) !== monthOf(data.dates[i - 1]));
       const signalMode = (p.rebalance === "signal");
       if (!periodic && !signalMode) return;
-      const t = targetWeights(Math.max(0, sigIdx), ind, data, p);
-      const cw = { tqqq: hold.tqqq / V, sqqq: hold.sqqq / V, jepq: hold.jepq / V, tlt: hold.tlt / V };
+      const t = late ? provisionalTarget(i, late[i], ind, data, p) : targetWeights(Math.max(0, sigIdx), ind, data, p);
+      const cw = { tqqq: hold.tqqq / V, sqqq: hold.sqqq / V, jepq: hold.jepq / V, tlt: hold.tlt / V, bil: hold.bil / V };
       const drift = sleeveDrift(cw,t);
       if (signalMode && !exceedsBand(drift,band)) return;
       rebalanceTo(t, i);
@@ -234,6 +321,8 @@
     const PX = { tqqq: data.tqqq_px || data.tqqq, sqqq: data.sqqq_px || data.sqqq, tlt: data.tlt_px || data.tlt };
     const OPX = { tqqq: data.tqqq_open_px || data.tqqq_open, sqqq: data.sqqq_open_px || data.sqqq_open, tlt: data.tlt_open_px || data.tlt_open };
     const anchorRet = data.anchor_px || anchorSeries;
+    const bilRet = data.bil_px || (data.anchors && data.anchors.bil);
+    const total = () => hold.tqqq + hold.sqqq + hold.jepq + hold.tlt + hold.bil;
     const openRatio=data.anchorOpenRatio?.[p.anchorKey||"jepq"];
     let anchorOpen=null, anchorFallbackDays=0;
     function overnight(i) {
@@ -244,12 +333,13 @@
       hold.tqqq *= OPX.tqqq[i] / PX.tqqq[i - 1];
       hold.sqqq *= OPX.sqqq[i] / PX.sqqq[i - 1];
       hold.tlt  *= OPX.tlt[i]  / PX.tlt[i - 1];
-      V = hold.tqqq + hold.sqqq + hold.jepq + hold.tlt;
+      V = total();
     }
     function grow(i, fromOpen) {
       hold.tqqq *= PX.tqqq[i] / (fromOpen ? OPX.tqqq[i] : PX.tqqq[i - 1]);
       hold.sqqq *= PX.sqqq[i] / (fromOpen ? OPX.sqqq[i] : PX.sqqq[i - 1]);
       hold.tlt  *= PX.tlt[i]  / (fromOpen ? OPX.tlt[i]  : PX.tlt[i - 1]);
+      if (hold.bil > 0) hold.bil *= bilRet[i] / bilRet[i - 1];
       for (const a of ASSETS) age[a] += 1;
       const totR = anchorRet[i] / (fromOpen && anchorOpen!=null ? anchorOpen : anchorRet[i-1]) - 1;
       if (p.jepqRouteIncome) {
@@ -260,8 +350,16 @@
         const pre = hold.jepq; hold.jepq *= (1 + totR);
         const income = dailyYield * pre; yrInc += income; basis.jepq += income;
       }
-      if (dailyFee > 0) { hold.tqqq *= (1 - dailyFee); hold.sqqq *= (1 - dailyFee); hold.jepq *= (1 - dailyFee); hold.tlt *= (1 - dailyFee); }
-      V = hold.tqqq + hold.sqqq + hold.jepq + hold.tlt;
+      if (dailyFee > 0) { hold.tqqq *= (1 - dailyFee); hold.sqqq *= (1 - dailyFee); hold.jepq *= (1 - dailyFee); hold.tlt *= (1 - dailyFee); hold.bil *= (1 - dailyFee); }
+      V = total();
+    }
+    // Near-close trade: step the leveraged funds back to the decision price, trade there, then let the new
+    // holdings take the late move into the close.
+    function nearClose(i) {
+      const up = 1 + late[i], dn = 1 - late[i];
+      hold.tqqq /= up; hold.sqqq /= dn; V = total();
+      maybeRebalance(i, i);
+      hold.tqqq *= up; hold.sqqq *= dn; V = total();
     }
     function finalizeYear(y) {
       let stNet = yrST + stCarry, ltNet = yrLT + ltCarry;
@@ -279,7 +377,7 @@
     rebalEvents.push({ date: data.dates[i0], ...tw }); hHist.push({ date: data.dates[i0], h: tw.h });
 
     for (let i = i0 + 1; i <= i1; i++) {
-      if (sameClose) { grow(i); maybeRebalance(i, i); }
+      if (sameClose) { grow(i); if (late) nearClose(i); else maybeRebalance(i, i); }
       else if (hasOpen) { overnight(i); maybeRebalance(i, i - 1); grow(i, true); }
       else { maybeRebalance(i, i - 1); grow(i); }
       const y = yearOf(data.dates[i]);
@@ -305,7 +403,7 @@
       dates, equity, equityAT, wHist, hHist, rebalEvents, ind, i0, i1, anchorFallbackDays, anchorKey: p.anchorKey || "jepq",
       tax: { on: taxOn, total: totTax, stGains: totST, ltGains: totLT, income: totInc,
              afterTaxFinal: equityAT[equityAT.length - 1], pctShortTerm: (totST + totLT) > 0 ? totST / (totST + totLT) : 0 },
-      stats: { rebalCount, turnoverSum, costSum, avgSqqq: sqqqExpSum / days, avgTlt: tltExpSum / days,
+      stats: { rebalCount, turnoverSum, costSum, avgSqqq: sqqqExpSum / days, avgTlt: tltExpSum / days, avgBil: bilExpSum / days,
                pctHedged: hedgedDays / days, vetoDays, safetyDays, whipDays }
     };
   }
@@ -441,6 +539,7 @@
   function seriesReturns(equity) { const r = []; for (let i = 1; i < equity.length; i++) r.push(equity[i] / equity[i - 1] - 1); return r; }
 
   const API = { warmup, weightDrift, sleeveDrift, exceedsBand, targetChange, mean, std, clip, percentile, dow, computeIndicators, computeADX, computeER,
+    signalIndicators, trendState, lateMoves, provisionalTarget,
     lookupSqqqFrac, whipsawActive, targetWeights, anchorSeriesFor, runBacktest, buyHold, buyHoldAfterTax, fifoTax, metrics, drawdownSeries, seriesReturns };
   if (typeof module !== "undefined" && module.exports) module.exports = API;
   root.Engine = API;

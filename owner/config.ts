@@ -12,7 +12,8 @@ const strategy=z.object({
     executeTiming:z.enum(["sameClose","nextOpen"]),
     rebalance:z.enum(["signal","weekly","monthly","daily"]),
     rebalanceBand:z.number().min(0).max(100),
-    lookup:z.array(z.object({h:z.number().min(0).max(1),f:z.number().min(0).max(1)})).min(1).max(50)
+    lookup:z.array(z.object({h:z.number().min(0).max(1),f:z.number().min(0).max(1)})).min(1).max(50),
+    trendBuffer:z.number().min(0).max(8).optional()
   })
 });
 const base=z.object({executionRevision:z.number().int().nonnegative().optional(),activeStrategy:strategy.optional(),alertStrategies:z.array(strategy).optional(),

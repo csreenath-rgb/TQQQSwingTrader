@@ -185,6 +185,39 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
       assert.equal(changed.executionRevision,3);
       await f.tick();assert.equal((await tracking(db)).latest.status,"review");
     });
+    await t.test("near-close preview with trend buffer and bear-only shorting reads QQQ, and refuses a stale QQQ quote",async()=>{
+      const d=JSON.parse(readFileSync("data/strategy_data.json","utf8")), days=d.dates.slice(-621), today=days.at(-1);
+      const now=Date.parse(today+"T17:45:00Z"), E=globalThis.Engine;
+      const strategy=structuredClone(JSON.parse(readFileSync("data/versions.json","utf8")).versions[0]);
+      Object.assign(strategy.params,{executeTiming:"sameClose",trendBuffer:5,bearShortOnly:true});
+      await db.prepare("UPDATE paper_config SET body=?").bind(JSON.stringify({activeStrategy:strategy})).run();
+      const env={OWNER:db,CONFIG:await mf.getKVNamespace("CONFIG"),ALPACA_BASE:"https://broker.test",ALPACA_KEY:"x",ALPACA_SECRET:"x"};
+      let staleQqq=false; const asked=new Set();
+      const chart=(name,close,adj,hi=close,lo=close)=>({chart:{result:[{timestamp:days.map(x=>Date.parse(x+"T15:00:00Z")/1000),
+        meta:{regularMarketPrice:close.at(-1),regularMarketTime:now/1000-(name==="QQQ"&&staleQqq?7200:60)},
+        indicators:{quote:[{close,high:hi,low:lo,open:close}],adjclose:[{adjclose:adj}]}}]}});
+      const tail=k=>d[k].slice(-621);
+      const answer=url=>{
+        if(url.includes("yahoo")){
+          const name=decodeURIComponent(url).match(/chart\/([^?]+)/)[1]; asked.add(name);
+          return name==="TQQQ"?chart(name,tail("tqqq_close"),tail("tqqq"),tail("tqqq_high"),tail("tqqq_low")):chart(name,tail(name==="QQQ"?"qqq":"vix"),tail(name==="QQQ"?"qqq":"vix"));
+        }
+        if(url.includes("/v2/clock"))return {is_open:true,timestamp:new Date(now).toISOString(),next_open:today+"T14:30:00Z",next_close:today+"T18:00:00Z"};
+        if(url.includes("/v2/calendar"))return days.map(date=>({date,open:"09:30",close:"16:00"}));
+        if(url.includes("/v2/account"))return {equity:"1000",cash:"1000",trading_blocked:false,account_blocked:false};
+        return [];
+      };
+      const worker={exports:{}};
+      Function("module","fetch",bundle("paper-worker/worker.js","cjs"))(worker,async url=>Response.json(answer(String(url))));
+      const r=await worker.exports.closeRebalance(env,{dry:true,now});
+      assert.equal(r.source,"yahoo-intraday",JSON.stringify(r));
+      assert(asked.has("QQQ"));
+      const p=strategy.params, want=E.targetWeights(d.dates.length-1,E.signalIndicators(d,p),d,p);
+      for(const [sym,key] of [["TQQQ","tqqq"],["SQQQ","sqqq"],["BIL","bil"],["JEPQ","jepq"]])
+        assert(Math.abs((r.targets.find(x=>x.symbol===sym)?.weight??0)-want[key])<1e-6,sym);
+      staleQqq=true;
+      assert.notEqual((await worker.exports.closeRebalance(env,{dry:true,now})).source,"yahoo-intraday");
+    });
     for(const issue of ["foreign","closed","revision","rejected","unexplained holdings"]){
       await t.test(issue+" blocks purchases",async()=>{
         const f=await fixture();await f.begin();f.sell();

@@ -35,7 +35,7 @@ const r=[];for(let i=1;i<bt.equity.length;i++)r.push(bt.equity[i]/bt.equity[i-1]
 const mu=r.reduce((s,x)=>s+x,0)/r.length, sd=Math.sqrt(r.reduce((s,x)=>s+(x-mu)**2,0)/r.length);
 let pk=bt.equity[0],mdd=0;for(const v of bt.equity){if(v>pk)pk=v;mdd=Math.min(mdd,v/pk-1);}
 ok("vol & maxDD recompute", relerr(m.volA,sd*Math.sqrt(252))<1e-9 && relerr(m.maxDD,mdd)<1e-9);
-let wbad=0;for(const w of bt.wHist) if(Math.abs(w.tqqq+w.sqqq+w.jepq+w.tlt-1)>1e-9)wbad++;
+let wbad=0;for(const w of bt.wHist) if(Math.abs(w.tqqq+w.sqqq+w.jepq+w.tlt+w.bil-1)>1e-9)wbad++;
 ok("weights sum to 1", wbad===0);
 
 // tax: taxAdvantaged -> after-tax == pretax
@@ -109,6 +109,43 @@ if (DATA.tqqq_open) {
 // sameClose timing: 100%TQQQ still == B&H
 const scTQ=E.runBacktest(DATA,{...base,enginePct:100,tradingCostBps:0,jepqRouteIncome:false,lookup:[{h:0,f:0},{h:1,f:0}],executeTiming:"sameClose"});
 ok("100%TQQQ sameClose == B&H", relerr(scTQ.equity.at(-1),E.buyHold(DATA.tqqq,DATA.dates,scTQ.dates,1e5).at(-1))<1e-9);
+
+// ---- near-close fills, trend buffer, short only in bear markets ----
+const near={...base,rebalance:"signal",executeTiming:"sameClose",smaWindow:20,rebalanceBand:10,jepqRouteIncome:false,startDate:"2011-01-01"};
+const same=(a,b)=>a.length===b.length&&a.every((x,i)=>x===b[i]);
+const exact=E.runBacktest(DATA,near), real=E.runBacktest(DATA,{...near,closeFill:"realistic"});
+ok("new settings switched off == not set", same(exact.equity,E.runBacktest(DATA,{...near,closeFill:"exact",trendBuffer:0,bearShortOnly:false}).equity));
+ok("realistic near-close ends below the exact close", real.equity.at(-1)<exact.equity.at(-1) && !exact.lateRange);
+ok("realistic near-close shows the median run inside its range", real.lateRange.low<=real.equity.at(-1) && real.equity.at(-1)<=real.lateRange.high && real.lateRange.low<real.lateRange.high);
+ok("realistic near-close is reproducible", same(real.equity,E.runBacktest(JSON.parse(JSON.stringify(DATA)),{...near,closeFill:"realistic"}).equity));
+ok("closeFill has no effect on next-open strategies", same(E.runBacktest(DATA,base).equity,E.runBacktest(DATA,{...base,closeFill:"realistic"}).equity));
+ok("100%TQQQ realistic == B&H (the late move cancels without trades)", relerr(E.runBacktest(DATA,{...near,closeFill:"realistic",enginePct:100,tradingCostBps:0,lookup:[{h:0,f:0},{h:1,f:0}]}).equity.at(-1),E.buyHold(DATA.tqqq,DATA.dates,exact.dates,1e5).at(-1))<1e-9);
+const N0=DATA.dates.length, lm=E.lateMoves(DATA,3), cutD={...DATA,tqqq:DATA.tqqq.slice(0,-50),dates:DATA.dates.slice(0,-50)};
+ok("late moves for past dates do not change as sessions are added", same(E.lateMoves(cutD,3),lm.slice(0,-50)));
+let eArr=[],soFar=[];for(let k=0;k<15;k++){const L=E.lateMoves(DATA,k);for(let i=250;i<N0;i++){eArr.push(L[i]);soFar.push(DATA.tqqq[i]/(1+L[i])/DATA.tqqq[i-1]-1);}}
+const mE=E.mean(eArr), mS=E.mean(soFar), corr=E.mean(eArr.map((x,i)=>(x-mE)*(soFar[i]-mS)))/E.std(eArr)/E.std(soFar);
+ok("late moves: about 19% of a day's size, no drift, unrelated to the day so far", Math.abs(E.std(eArr)/E.std(soFar)-0.19)<0.015 && Math.abs(mE)<2e-4 && Math.abs(corr)<0.03);
+const full={...near,trendBuffer:5,bearShortOnly:true,whipsaw:true,whipsawDetector:"er",erThresh:0.1}, fi=E.signalIndicators(DATA,full);
+let pBad=0;
+for(let i=N0-900;i<N0;i+=7){   // the shortcut must equal recomputing every indicator from a series that ends on the provisional price
+  const e=lm[i], cutS=a=>a.slice(0,i+1), s={tqqq:cutS(DATA.tqqq),qqq:cutS(DATA.qqq),vix:cutS(DATA.vix),tqqq_high:cutS(DATA.tqqq_high),tqqq_low:cutS(DATA.tqqq_low),tqqq_close:cutS(DATA.tqqq_close)};
+  s.tqqq[i]/=1+e; s.qqq[i]/=1+e/3;
+  const a=E.provisionalTarget(i,e,fi,DATA,full), b=E.targetWeights(i,E.signalIndicators(s,full),s,full);
+  if(["tqqq","sqqq","tlt","bil","jepq","h","rsi","vol","er","sma"].some(k=>relerr(a[k],b[k])>1e-6&&Math.abs(a[k]-b[k])>1e-9)||a.below!==b.below)pBad++;
+}
+ok("provisional signal == full recomputation at the provisional price", pBad===0);
+ok("trend buffer: flips only past the band", JSON.stringify(E.trendState([99,101,104,106,101,96,94],Array(7).fill(100),5))===JSON.stringify([true,true,true,false,false,false,true]));
+let win=0;for(const [w,b] of [[5,8],[10,8],[20,5],[20,8],[50,5],[200,5]]){const f=E.signalIndicators(DATA,{...near,smaWindow:w,trendBuffer:b}).below;
+  for(let i=600;i<N0;i++){const t=DATA.tqqq.slice(i-599,i+1);if(E.trendState(t,E.computeIndicators(t,w,14,20).sma,b).at(-1)!==f[i])win++;}}
+ok("trend buffer: the Worker's 600-session window gives the same state as full history", win===0);
+const buf=E.runBacktest(DATA,{...near,trendBuffer:5});
+ok("trend buffer reduces trades", buf.stats.rebalCount<exact.stats.rebalCount*0.8);
+const bt3=E.runBacktest(DATA,{...near,bearShortOnly:true}), bi=bt3.ind;
+ok("bear-only: SQQQ is held only while QQQ is below its 200-day average", bt3.dates.every((d,k)=>bt3.wHist[k].sqqq<1e-9||bi.bear[bt3.i0+k]===true||!bt3.rebalEvents.some(x=>x.date===d&&x.sqqq>0)) && bt3.rebalEvents.every(x=>x.sqqq===0||bi.bear[DATA.dates.indexOf(x.date)]) && bt3.stats.avgBil>0.01);
+ok("bear-only: weights sum to 1", bt3.wHist.every(w=>Math.abs(w.tqqq+w.sqqq+w.jepq+w.tlt+w.bil-1)<1e-9));
+const ab=E.runBacktest(DATA,{...near,bearShortOnly:true,anchorKey:"bil"});
+ok("bear-only with a BIL anchor uses one BIL sleeve", ab.stats.avgBil===0 && ab.rebalEvents.some(x=>x.jepq>0.31));
+ok("bear-only without QQQ/BIL prices is refused", !!E.runBacktest({...DATA,qqq:null},{...near,bearShortOnly:true}).error);
 
 console.log("\n"+(fails?fails+" FAILURES":"ALL ENGINE TESTS PASSED"));
 process.exit(fails?1:0);
