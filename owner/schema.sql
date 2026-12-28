@@ -1,3 +1,9 @@
+CREATE TABLE IF NOT EXISTS paper_config (
+  id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL, body TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS paper_execution (
+  session TEXT PRIMARY KEY, revision INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS passkeys (
   id TEXT PRIMARY KEY, public_key TEXT NOT NULL, counter INTEGER NOT NULL
 );

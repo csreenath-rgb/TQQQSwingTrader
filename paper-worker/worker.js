@@ -1,6 +1,8 @@
 import { dispatch } from "../backup/worker.ts";
 import { owner, session } from "../owner/worker.ts";
 import { record, receipts } from "../owner/delivery.ts";
+import { readConfig, updateConfig, claimSession } from "../owner/config.ts";
+import { execute, validTargets, reconcile } from "../owner/execution.ts";
 import { planRebalance } from "./rebalance.mjs";
 import { ENGINE_DEFAULTS, etDate, parseYahoo, buildSeries, seriesFromDataset, computeTarget, toTargets, cadenceDue, bandFor, closeWindow, isSameDay, patchToday } from "./signal.mjs";
 const cors = o => ({ "Access-Control-Allow-Origin": o, "Access-Control-Allow-Methods": "GET,POST,OPTIONS", "Access-Control-Allow-Headers": "content-type,x-access-token,x-dashboard-session", "Access-Control-Max-Age": "86400" });
@@ -17,7 +19,7 @@ async function alpaca(env, path, method = "GET", body) {
 }
 async function kvGet(env, key, dflt) { if (!env.CONFIG) return dflt; try { const v = JSON.parse(await env.CONFIG.get(key)); return v == null ? dflt : v; } catch (e) { return dflt; } }
 async function kvPut(env, key, val) { if (env.CONFIG) await env.CONFIG.put(key, JSON.stringify(val)); }
-const readConfig = env => kvGet(env, "config", {});
+
 const readRuns = env => kvGet(env, "runs", []);
 const writeRuns = (env, runs) => kvPut(env, "runs", runs.slice(0, 30));
 const readAlerts = env => kvGet(env, "alerts", []);
@@ -28,26 +30,24 @@ async function tradingDays(env, now) {
   return { today, days: (Array.isArray(cal) ? cal : []).map(c => c.date) };
 }
 
-// Shared by the manual /rebalance route and the scheduled run: plan against live positions, cancel stale
-// orders, then sells before buys. Market orders placed before the open fill at the open.
-async function executeRebalance(env, targets, band, dry) {
-  const acct = await alpaca(env, "/v2/account");
-  let positions = []; try { positions = await alpaca(env, "/v2/positions"); } catch (e) {}
-  const posMap = {}; positions.forEach(p => posMap[p.symbol] = +p.market_value);
-  const equity = +acct.equity;
-  const plan = planRebalance(equity, posMap, targets, { band: band || 0 });
-  const results = [];
-  if (plan.skipped || dry) return { equity, skipped: !!plan.skipped, drift: plan.drift, band: plan.band, plan, results, canceled: 0 };
-  let canceled = 0;
-  try { const cc = await alpaca(env, "/v2/orders", "DELETE"); if (Array.isArray(cc)) canceled = cc.length; } catch (e) {}
-  if (canceled) await new Promise(r => setTimeout(r, 1200));
-  for (const sym of plan.closes) { try { await alpaca(env, "/v2/positions/" + encodeURIComponent(sym), "DELETE"); results.push({ symbol: sym, action: "close", ok: true }); } catch (e) { results.push({ symbol: sym, action: "close", ok: false, error: e.message }); } }
-  const place = async ord => { try { await alpaca(env, "/v2/orders", "POST", { symbol: ord.symbol, notional: ord.notional, side: ord.side, type: "market", time_in_force: "day" }); results.push({ ...ord, ok: true }); } catch (e) { results.push({ ...ord, ok: false, error: e.message }); } };
-  for (const ord of plan.orders.filter(x => x.side === "sell")) await place(ord);
-  for (const ord of plan.orders.filter(x => x.side === "buy")) await place(ord);
-  return { equity, skipped: false, plan, results, canceled };
+const brokerFor = env => (path,method,body) => alpaca(env,path,method,body);
+async function executeRebalance(env, targets, band, dry, day, revision) {
+  if(!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(day)) throw Error("Invalid session");
+  return execute(brokerFor(env),planRebalance,targets,band,dry,day,()=>claimSession(env.OWNER,day,revision));
 }
-
+async function verifyRecent(env, list) {
+  // Only broker reads. Retain the original record if the broker cannot confirm a later status.
+  for (const entry of list.filter(r => ["partial","submitted"].includes(r.status)).slice(0,3)) {
+    try {
+      const count = entry.plan.orders.length + entry.plan.closes.length;
+      const status = await reconcile(brokerFor(env),entry.results,count);
+      if(status==="filled") {
+        const snapshot=await executeRebalance(env,entry.targets,Math.max(.005,entry.band||0),true,entry.session,0);
+        entry.status=snapshot.skipped?"filled":"review";
+      } else entry.status=status;
+    } catch { entry.status="review"; }
+  }
+}
 // Price history: Yahoo first (TQQQ OHLC + VIX), then the dashboard's compact dataset as a fallback.
 // Only sessions before `cutoff` are used, and the series must end exactly on `expectedLast` — never stale data.
 async function yahooJSON(ticker) {
@@ -108,11 +108,11 @@ async function kickEmailNotifier(env, test = false) {
 }
 const fmtTargets = t => (t || []).map(x => x.symbol + " " + Math.round(x.weight * 100) + "%").join(", ");
 function describeRun(e) {
-  const head = (e.status === "traded" ? "PAPER REBALANCE EXECUTED" : "PAPER AUTO-REBALANCE ERROR") + " — " + (e.strategy || "?");
+  const head = "PAPER REBALANCE " + e.status.toUpperCase() + " — " + (e.strategy || "?");
   const lines = [head, "Session: " + e.session + (e.signalDate ? " (signal from " + e.signalDate + " close, fills at the open)" : "")];
   if (e.targets) lines.push("Target: " + fmtTargets(e.targets));
   if (e.equity) lines.push("Equity: $" + Math.round(e.equity).toLocaleString("en-US"));
-  for (const r of e.results || []) lines.push("  " + r.symbol + " " + (r.side || r.action || "") + (r.notional ? " $" + Math.round(r.notional).toLocaleString("en-US") : "") + " — " + (r.ok ? "ok" : "FAILED: " + r.error));
+  for (const r of e.results || []) lines.push("  " + r.symbol + " " + (r.side || r.action || "") + (r.notional ? " $" + Math.round(r.notional).toLocaleString("en-US") : "") + " — " + (r.status || (r.ok ? "submitted" : "failed")));
   if (e.error) lines.push("Error: " + e.error);
   lines.push("Alpaca paper account. Educational tool, not investment advice.");
   return lines.join("\n");
@@ -142,13 +142,13 @@ export async function autoRebalance(env, opts = {}) {
     entry.targets = toTargets(tw, p.anchorKey);
     if (!cadenceDue(p.rebalance, today, entry.signalDate)) entry.status = "skipped-cadence";
     else {
-      const r = await executeRebalance(env, entry.targets, bandFor(p), entry.dry);
+      const r = await executeRebalance(env, entry.targets, bandFor(p), entry.dry, today, cfg.revision);
       Object.assign(entry, { equity: r.equity, drift: r.drift, band: r.band, plan: r.plan, results: r.results, canceled: r.canceled });
-      entry.status = entry.dry ? "dry-run" : (r.skipped ? "skipped-band" : "traded");
+      entry.status = r.status;
     }
   } catch (e) { entry.status = "error"; entry.error = String(e.message || e); }
   if (!entry.dry) {
-    const notify = entry.status === "traded" || entry.status === "error";
+    const notify = ["submitted","partial","filled","failed","error","review"].includes(entry.status);
     if (notify) entry.telegramSent = await telegram(env, describeRun(entry), entry.id);
     runs.unshift(entry); await writeRuns(env, runs);
     if (notify) await kickEmailNotifier(env);
@@ -169,6 +169,11 @@ async function loadSeriesIntraday(env, today, prev, nowMs) {
   if (n < 150 || s.dates[n - 1] !== today || s.dates[n - 2] !== prev) throw new Error("Intraday series incomplete (ends " + s.dates[n - 1] + ", expected " + prev + " then " + today + ")");
   if (s.lastVixFilled) throw new Error("No live VIX value for today — not trading on a stale VIX");
   if (s.filled) console.log("[closeRebalance] repaired " + s.filled + " Yahoo bar(s) with missing fields");
+  for (const [name,quote] of [["TQQQ",tj],["VIX",vj]]) {
+    const stamp=Number(quote.chart.result[0].meta?.regularMarketTime)*1000;
+    if(!Number.isFinite(stamp)||etDate(stamp)!==today||stamp>nowMs+60000||nowMs-stamp>1200000)
+      throw Error("Missing or stale "+name+" quote");
+  }
   const age = (nowMs / 1000 - ((tj.chart.result[0].meta || {}).regularMarketTime || 0)) / 60;
   if (age > 20) throw new Error("Live TQQQ price is " + Math.round(age) + " min old — not trading on stale intraday data");
   return { ...s, source: "yahoo-intraday", priceAgeMin: Math.round(age) };
@@ -204,16 +209,16 @@ export async function closeRebalance(env, opts = {}) {
     entry.targets = toTargets(tw, p.anchorKey);
     if (!cadenceDue(p.rebalance, today, prev)) entry.status = "skipped-cadence";
     else {
-      const r = await executeRebalance(env, entry.targets, bandFor(p), entry.dry);
+      const r = await executeRebalance(env, entry.targets, bandFor(p), entry.dry, today, cfg.revision);
       Object.assign(entry, { equity: r.equity, drift: r.drift, band: r.band, plan: r.plan, results: r.results, canceled: r.canceled });
-      entry.status = entry.dry ? "dry-run" : (r.skipped ? "skipped-band" : "traded");
+      entry.status = r.status;
     }
   } catch (e) {
     entry.status = "error"; entry.error = String(e.message || e);
     if (!lastChance && !entry.dry) return entry;   // a later tick before the close will retry; don't log/notify yet
   }
   if (!entry.dry) {
-    const notify = entry.status === "traded" || entry.status === "error";
+    const notify = ["submitted","partial","filled","failed","error","review"].includes(entry.status);
     if (notify) entry.telegramSent = await telegram(env, describeRun(entry), entry.id);
     runs.unshift(entry); await writeRuns(env, runs);
     if (notify) await kickEmailNotifier(env);
@@ -232,7 +237,7 @@ function breakdown(tw, p) {
     + (tw.whip ? " · WHIPSAW→TLT" : "") + (tw.safety ? " · VIX-safety→TLT" : "") + (tw.vetoed ? " · OVERSOLD-VETO" : "");
 }
 function cadenceText(p) {
-  if (isSameDay(p)) return "Same-day setting: the Worker trades ~15 min before the close on the signal day, so this after-close alert confirms a change it already acted on" + (p.rebalance === "signal" ? ` (when drift exceeded the ${p.rebalanceBand != null ? p.rebalanceBand : 5}% band).` : ".");
+  if (isSameDay(p)) return "Closing target only. The earlier near-close decision uses provisional prices and actual holdings. Check the run log for execution.";
   const m = p.rebalance || "weekly";
   if (m === "signal") return `Evaluated every trading day; rebalances at the next open (9:30 ET) when drift exceeds the ${p.rebalanceBand != null ? p.rebalanceBand : 5}% band.`;
   if (m === "daily") return "Rebalances at the next open (9:30 ET).";
@@ -279,18 +284,17 @@ export async function signalAlerts(env, opts = {}) {
     for (const x of list) {
       const p = { ...ENGINE_DEFAULTS, ...x.params }, alab = String(p.anchorKey || "jepq").toUpperCase();
       const tw = computeTarget(s, p);
-      const tgt = { tqqq: +tw.tqqq.toFixed(4), sqqq: +tw.sqqq.toFixed(4), jepq: +tw.jepq.toFixed(4), tlt: +tw.tlt.toFixed(4) };
+      const tgt = {tqqq:tw.tqqq,sqqq:tw.sqqq,jepq:tw.jepq,tlt:tw.tlt};
       const prev = st.strategies[x.name], pt = (prev && prev.target) || {};
-      const drift = ["tqqq", "sqqq", "jepq", "tlt"].reduce((a, k) => a + Math.abs(tgt[k] - (pt[k] || 0)), 0);
-      const thr = p.rebalance === "signal" ? (p.rebalanceBand != null ? +p.rebalanceBand : 5) / 100 : 0.005;
+      const {drift,threshold:thr,changed} = globalThis.Engine.targetChange(pt,tgt,p);
       const head = tw.whip ? "Whipsaw → TLT" : stateLabel(tw.h), bd = breakdown(tw, p);
-      if (prev && (drift > thr || opts.force)) {
+      if (prev && (changed || opts.force)) {
         const tag = `${x.name}  [${p.enginePct}% engine / ${alab} anchor]` + (activeName && x.name !== activeName ? "  (alerts only — not the active paper strategy)" : "");
         const prevStr = pt.tqqq != null ? pctw(pt, alab) : "n/a";
-        const body = `LEVERAGED ROTATION — REBALANCE SIGNAL\nStrategy: ${tag}\nAs of ${today} close\n\nState : ${head}  (hedge score ${tw.h.toFixed(2)} / 1.0)\nTarget: ${pctw(tw, alab)}\nPrev  : ${prevStr}\n\nSignals: ${bd}\n\nAnchor sleeve = ${alab}. ${cadenceText(p)}\nEducational tool, not investment advice.`;
-        out.push({ kind: "signal", strategy: x.name, subject: `[Strategy] ${x.name}: REBALANCE → ${head} (${pctw(tw, alab)})`, body });
+        const body = `LEVERAGED ROTATION — TARGET CHANGE\nStrategy: ${tag}\nAs of ${today} close\n\nState : ${head}  (hedge score ${tw.h.toFixed(2)} / 1.0)\nTarget: ${pctw(tw, alab)}\nPrev  : ${prevStr}\n\nSignals: ${bd}\n\nAnchor sleeve = ${alab}. ${cadenceText(p)}\nEducational tool, not investment advice.`;
+        out.push({ kind: "signal", strategy: x.name, subject: `[Strategy] ${x.name}: TARGET → ${head} (${pctw(tw, alab)})`, body });
       }
-      result.messages.push({ strategy: x.name, state: head, h: +tw.h.toFixed(3), target: pctw(tw, alab), drift: +drift.toFixed(4), threshold: thr, alert: !!(prev && (drift > thr || opts.force)), initialized: !prev });
+      result.messages.push({ strategy: x.name, state: head, h: +tw.h.toFixed(3), target: pctw(tw, alab), drift: +drift.toFixed(4), threshold: thr, alert: !!(prev && (changed || opts.force)), initialized: !prev });
       st.strategies[x.name] = { asof: today, state: head, score: +tw.h.toFixed(4), target: tgt, breakdown: bd, updated: now.toISOString() };
     }
     st.lastSession = today;
@@ -323,24 +327,11 @@ export default {
     try {
       if (url.pathname === "/health") return json({ ok: true, kv: !!env.CONFIG, scheduler: "cloudflare-cron", telegram: !!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID), instantEmail: !!(env.GH_DISPATCH_TOKEN && env.GH_REPO) }, 200, o);
       if (url.pathname === "/config") {
-        if (!env.CONFIG) return json({ error: "KV not configured on this worker" }, 503, o);
-        if (req.method === "POST") {
-          const body = await req.json();
-          const cfg = await readConfig(env);
-          if (body.alertStrategies !== undefined) cfg.alertStrategies = body.alertStrategies;
-          if (body.activeStrategy !== undefined) {
-            // Remember WHEN the traded strategy changed, so the dashboard can compare the account with the
-            // simulation of the strategy it was actually running (not today's choice replayed over all history).
-            const changed = JSON.stringify(cfg.activeStrategy || null) !== JSON.stringify(body.activeStrategy);
-            cfg.activeStrategy = body.activeStrategy;
-            if (changed && body.activeStrategy) {
-              cfg.activeSince = new Date().toISOString();
-              cfg.activeHistory = [{ name: body.activeStrategy.name, since: cfg.activeSince, executeTiming: (body.activeStrategy.params || {}).executeTiming }].concat(cfg.activeHistory || []).slice(0, 20);
-            }
-          }
-          cfg.updated = new Date().toISOString();
-          await kvPut(env, "config", cfg);
-          return json({ ok: true, cfg }, 200, o);
+        if(req.method==="POST"){
+          const body=await req.json();
+          if(!Number.isInteger(body.revision)) return json({error:"Reload Worker configuration before saving."},409,o);
+          const cfg=await updateConfig(env,body);
+          return cfg?json({ok:true,cfg},200,o):json({error:"Configuration changed elsewhere. Refresh before saving."},409,o);
         }
         return json(await readConfig(env), 200, o);
       }
@@ -353,6 +344,7 @@ export default {
           await (isRuns ? writeRuns(env, list) : writeAlerts(env, list));
           return json({ ok: true }, 200, o);
         }
+        if (isRuns) await verifyRecent(env,list);
         await receipts(env.OWNER,list);
         return json(isRuns ? { runs: list } : { alerts: list }, 200, o);
       }
@@ -417,7 +409,7 @@ export default {
       }
       if (url.pathname === "/account") {
         const acct = await alpaca(env, "/v2/account");
-        let positions = []; try { positions = await alpaca(env, "/v2/positions"); } catch (e) {}
+        const positions = await alpaca(env, "/v2/positions");
         let history = null;
         try { const h = await alpaca(env, "/v2/account/portfolio/history?period=1A&timeframe=1D"); history = { timestamp: h.timestamp, equity: h.equity }; } catch (e) { history = { error: String(e.message || e) }; }
         return json({ equity: +acct.equity, last_equity: +acct.last_equity, cash: +acct.cash, buying_power: +acct.buying_power, status: acct.status,
@@ -425,10 +417,26 @@ export default {
       }
       if (url.pathname === "/rebalance" && req.method === "POST") {
         const body = await req.json();
-        const targets = (body.targets || []).filter(t => t.symbol && t.weight > 0.0005);
-        if (!targets.length) return json({ error: "no targets" }, 400, o);
-        const r = await executeRebalance(env, targets, +body.band || 0, false);
-        return json({ ok: true, ...r }, 200, o);
+        const cfg=await readConfig(env), act=cfg.activeStrategy;
+        if(!act||cfg.revision!==body.revision) return json({error:"Worker strategy changed. Reload before submitting."},409,o);
+        const requested=validTargets(body.targets);
+        const now=new Date(), {today,days}=await tradingDays(env,now);
+        const previous=days.filter(d=>d<today).pop();
+        const clock=await alpaca(env,"/v2/clock");
+        if(!days.includes(today)||!clock.is_open||!previous||body.asOf!==previous)
+          return json({error:"Manual execution requires an open session and the latest completed session in the dashboard."},409,o);
+        const p=act.params;
+        const series=await loadSeries(env,today,previous);
+        const expected=validTargets(toTargets(computeTarget(series,p),p.anchorKey));
+        if(requested.length!==expected.length||expected.some(x=>!requested.some(t=>t.symbol===x.symbol&&Math.abs(x.weight-t.weight)<1e-7)))
+          return json({error:"Local target differs from the Worker. Refresh before submitting."},409,o);
+        const r=await executeRebalance(env,expected,bandFor(p),false,today,cfg.revision);
+        if(!r.skipped && r.status!=="balanced"){
+          const runs=await readRuns(env);
+          runs.unshift({...r,session:today,id:now.toISOString(),trigger:"manual",strategy:act.name,targets:expected,signalDate:previous});
+          await writeRuns(env,runs);
+        }
+        return json({ok:r.status==="filled"||r.skipped||r.status==="balanced",...r},200,o);
       }
       return json({ error: "not found" }, 404, o);
     } catch (e) { return json({ error: e.message || String(e) }, 500, o); }

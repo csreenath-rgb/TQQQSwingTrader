@@ -17,6 +17,7 @@
     "@simplewebauthn/browser": "^13.3.0",
     "@simplewebauthn/server": "^13.3.3",
     "@types/node": "^22.20.8",
+    "chart.js": "^4.5.0",
     "esbuild": "^0.25.12",
     "jsdom": "^24.1.0",
     "miniflare": "^4.20260730.0",

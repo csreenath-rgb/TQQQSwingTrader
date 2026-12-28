@@ -38,6 +38,7 @@ export function start(app: App, fresh: boolean) {
   } catch {
     state = { enabled: false, recovering: fresh, pending: false };
   }
+  let confirmed: ReturnType<App["read"]> | undefined;
   let prior = JSON.stringify(app.read());
   let busy = false, stale = false, changed = 0, timer = 0;
   const save = () => {
@@ -57,7 +58,7 @@ export function start(app: App, fresh: boolean) {
     const generation = changed;
     try {
       show("Checking GitHub…");
-      let remote = await latest();
+      let remote = await latest(); confirmed=remote.versions;
       if (generation !== changed || stale) return;
       const local = mode === "restore" ? "" : encode(app.read());
       const other = encode(remote.versions);
@@ -89,7 +90,7 @@ export function start(app: App, fresh: boolean) {
         for (const delay of [6000, 9000, 15000, 20000, 30000]) {
           await new Promise(resolve => setTimeout(resolve, delay));
           if (stale) return;
-          remote = await latest();
+          remote = await latest(); confirmed=remote.versions;
           if (remote.base !== state.base) break;
         }
         if (remote.base === state.base) { show("Pending confirmation. Check GitHub Actions or retry."); retry(120000); return; }
@@ -133,6 +134,7 @@ export function start(app: App, fresh: boolean) {
   save();
   const ready = typeof fetch === "function" ? sync() : Promise.resolve();
   return {
+    remote:()=>confirmed,
     ready,
     setEnabled(enabled: boolean) {
       toggle.checked = state.enabled = enabled;

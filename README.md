@@ -151,3 +151,25 @@ To enable automatic uploads, sign in and select **Auto backup to public GitHub**
 Saves, updates, imports and deletions queue the latest list. Wait for **Synced** before clearing site data. Pending edits retry when the dashboard reconnects or reopens. A conflict keeps your local list. Export it first, then restore the remote copy or deliberately replace it with **Back up now**. Backups do not change the Worker's active trading configuration.
 
 The Worker checks the owner header and validates the snapshot before using its existing Actions dispatch permission. The strategy-backup workflow writes only `data/versions.json` with the expected file revision. A manual run with no input tests the authenticated path using the current list. The embedded fallback refreshes at the next dashboard build. Run `npm ci`, `npm test` and `npm run test:backup` to verify locally.
+
+## Strategy review follow-up, 28 December 2026
+
+### Phase 1. Paper execution and settings (1, 2, 4, 14)
+
+Use a dedicated paper account. The planner may sell any supported fund outside the target. Unknown symbols, short positions, inconsistent balances, missing positions and unverified open orders stop execution. Only stale tagged strategy orders are eligible for cancellation. A confirmed submission can still be pending. Check the broker and the run log for partial, failed or review results. Purchases wait for confirmed sales. A pending sale, including a premarket sale, can leave purchases unsubmitted. There is no automatic second batch that session.
+
+Apply `owner/schema.sql` before deploying the Worker. The first configuration read can seed D1 from the previous Worker key. D1 then owns the active strategy and alert list. After a revision conflict, reload and review before saving. Manual execution requires an open market, the latest completed session and the verified Worker target. A manual batch consumes the same session reservation as the schedule.
+
+### Phase 2. Signals and charts (3, 5–9)
+
+The banner compares consecutive closing targets. Alerts compare with the last recorded target. Trading compares holdings with the target using the sum of absolute weight differences. Moving five percentage points between funds counts as ten. Charts keep all sessions, mark the proxy boundary only inside the window and benchmark TQQQ against QQQ. Comparisons share capital, effective dates, account type and tax rates. Strategy taxes reflect realized results and modeled income. Benchmark taxes assume liquidation. Through latest session changes the displayed period while retaining saved end dates. Paper comparisons end at the last common date.
+
+### Phase 3. Timing and accounting (10, 11)
+
+Final-close simulations approximate the earlier live decision. Daily bars cannot reproduce provisional prices. The Worker checks both TQQQ and VIX timestamps. Routed income uses the same opening anchor balance for the debit and credit.
+
+### Phase 4. Refresh and failure handling (12, 13)
+
+Refresh reconciles the last 41 stored sessions plus new dates, validates required prices and records the checked interval in metadata. Earlier history is outside this check. An invalid window clears results and disables report exports and manual execution.
+
+Run `node --test test/review.test.mjs`, `node test/owner.mjs` and `python -m unittest discover -s test -p "test_*.py"` alongside the standard tests. Browser tests require Chrome. They intercept requests and use simulated services. No test needs a broker key.

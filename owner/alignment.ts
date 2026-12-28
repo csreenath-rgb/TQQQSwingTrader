@@ -26,7 +26,7 @@ export function alignment(input: unknown) {
   return { level: "ok", text: "Live alerts match paper trading · " + active.name };
 }
 
-export function monitor(read: () => Promise<unknown>, connected: () => boolean) {
+export function monitor(read: () => Promise<unknown>, connected: () => boolean, local=()=>"") {
   const status = document.getElementById("alignmentStatus")!;
   let generation = 0;
   function show(level: string, text: string) {
@@ -43,7 +43,7 @@ export function monitor(read: () => Promise<unknown>, connected: () => boolean) 
       const result = await (write || read)();
       if (id === generation) {
         const report = alignment(write ? z.object({cfg:z.unknown()}).parse(result).cfg : result);
-        show(report.level, report.text);
+        const issue=local(); show(issue?'warning':report.level,report.text+(issue?' · '+issue:''));
       }
       return result;
     } catch (error) {

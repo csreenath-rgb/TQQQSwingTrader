@@ -127,12 +127,27 @@
     return { tqqq: wT, sqqq: wS, jepq: wJ, tlt: wTLT, anchorW: wJ, h, rsi, vol, vix, adx, er, price, sma, vetoed, safety, whip, sFrac };
   }
 
+  function weightDrift(actual, target) {
+    return [...new Set([...Object.keys(actual), ...Object.keys(target)])]
+      .reduce((sum,key)=>sum+Math.abs((actual[key] ?? 0)-(target[key] ?? 0)),0);
+  }
+  function sleeveDrift(a,b) {
+    const pick = x => ({tqqq:x.tqqq,sqqq:x.sqqq,tlt:x.tlt,jepq:x.jepq});
+    return weightDrift(pick(a),pick(b));
+  }
+  function exceedsBand(drift, band) { return drift > band + 1e-10; }
+  function targetChange(a,b,p) {
+    const drift=sleeveDrift(a,b);
+    const threshold=p.rebalance==="signal" ? (p.rebalanceBand ?? 5)/100 : .005;
+    return {drift, threshold, changed:exceedsBand(drift,threshold)};
+  }
   function weeklyBoundary(i, dates) { return dow(dates[i]) < dow(dates[i - 1]); }
   function anchorSeriesFor(data, key) {
     if (data.anchors && data.anchors[key]) return data.anchors[key];
     return data.jepq || (data.anchors && data.anchors.jepq);
   }
 
+  const warmup=p=>Math.max(p.smaWindow, p.rsiWindow, p.volWindow, 2 * (p.adxWindow || 14), p.erWindow || 10) + 1;
   function runBacktest(data, p) {
     const N = data.dates.length;
     const ind = computeIndicators(data.tqqq, p.smaWindow, p.rsiWindow, p.volWindow);
@@ -140,7 +155,7 @@
     ind.er = computeER(data.tqqq, p.erWindow || 10);
     const anchorSeries = anchorSeriesFor(data, p.anchorKey || "jepq");
     const anchorYield = (p.anchorYield != null ? p.anchorYield : p.jepqYield) || 0;
-    const lag = (p.executeTiming === "sameClose") ? 0 : (p.signalLagDays != null ? p.signalLagDays : 1);
+    const lag = p.executeTiming === 'sameClose' ? 0 : 1;
     const sameClose = (p.executeTiming === "sameClose");
     const band = (p.rebalance === "signal") ? ((p.rebalanceBand != null ? p.rebalanceBand : 5) / 100) : 0;
     const taxOn = (p.accountType === "taxable");
@@ -151,7 +166,7 @@
     let i0 = 0, i1 = N - 1;
     if (p.startDate) while (i0 < N && data.dates[i0] < p.startDate) i0++;
     if (p.endDate) { i1 = N - 1; while (i1 > 0 && data.dates[i1] > p.endDate) i1--; }
-    const warm = Math.max(p.smaWindow, p.rsiWindow, p.volWindow, 2 * (p.adxWindow || 14), p.erWindow || 10) + 1;
+    const warm = warmup(p);
     i0 = Math.max(i0, warm, lag + 1);
     if (i0 >= i1) return { error: "Not enough data in the selected window." };
 
@@ -203,8 +218,8 @@
       if (!periodic && !signalMode) return;
       const t = targetWeights(Math.max(0, sigIdx), ind, data, p);
       const cw = { tqqq: hold.tqqq / V, sqqq: hold.sqqq / V, jepq: hold.jepq / V, tlt: hold.tlt / V };
-      const drift = Math.abs(t.tqqq - cw.tqqq) + Math.abs(t.sqqq - cw.sqqq) + Math.abs(t.jepq - cw.jepq) + Math.abs(t.tlt - cw.tlt);
-      if (signalMode && drift <= band) return;
+      const drift = sleeveDrift(cw,t);
+      if (signalMode && !exceedsBand(drift,band)) return;
       rebalanceTo(t, i);
     }
     // Next-open fills: when opening prices exist, the position held overnight earns close(i-1)->open(i),
@@ -228,8 +243,9 @@
       for (const a of ASSETS) age[a] += 1;
       const totR = anchorRet[i] / anchorRet[i - 1] - 1;
       if (p.jepqRouteIncome) {
+        const opening = hold.jepq;
         const priceR = totR - dailyYield; hold.jepq *= (1 + priceR);
-        const income = dailyYield * hold.jepq; yrInc += income; buyAsset("tqqq", income);
+        const income = dailyYield * opening; yrInc += income; buyAsset("tqqq", income);
       } else {
         const pre = hold.jepq; hold.jepq *= (1 + totR);
         const income = dailyYield * pre; yrInc += income; basis.jepq += income;
@@ -238,7 +254,8 @@
       V = hold.tqqq + hold.sqqq + hold.jepq + hold.tlt;
     }
     function finalizeYear(y) {
-      const stNet = yrST + stCarry, ltNet = yrLT + ltCarry; let stTax = 0, ltTax = 0;
+      let stNet = yrST + stCarry, ltNet = yrLT + ltCarry;
+      if(stNet * ltNet < 0) { const offset = Math.min(Math.abs(stNet), Math.abs(ltNet)); stNet -= Math.sign(stNet)*offset; ltNet -= Math.sign(ltNet)*offset; } let stTax = 0, ltTax = 0;
       if (stNet < 0) stCarry = stNet; else { stTax = stNet * stRate; stCarry = 0; }
       if (ltNet < 0) ltCarry = ltNet; else { ltTax = ltNet * ltRate; ltCarry = 0; }
       const incTax = Math.max(0, yrInc) * incRate;
@@ -414,7 +431,7 @@
   }
   function seriesReturns(equity) { const r = []; for (let i = 1; i < equity.length; i++) r.push(equity[i] / equity[i - 1] - 1); return r; }
 
-  const API = { mean, std, clip, percentile, dow, computeIndicators, computeADX, computeER,
+  const API = { warmup, weightDrift, sleeveDrift, exceedsBand, targetChange, mean, std, clip, percentile, dow, computeIndicators, computeADX, computeER,
     lookupSqqqFrac, whipsawActive, targetWeights, anchorSeriesFor, runBacktest, buyHold, buyHoldAfterTax, fifoTax, metrics, drawdownSeries, seriesReturns };
   if (typeof module !== "undefined" && module.exports) module.exports = API;
   root.Engine = API;

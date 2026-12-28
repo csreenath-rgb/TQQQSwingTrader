@@ -25,18 +25,18 @@ def call(path, body=None):
         return json.load(r)
 
 def describe(r):
-    traded = r.get("status") == "traded"
-    lines = [("PAPER REBALANCE EXECUTED" if traded else "PAPER AUTO-REBALANCE ERROR") + " - " + str(r.get("strategy", "?")),
+    label = "PAPER REBALANCE " + str(r.get("status", "unknown")).upper()
+    lines = [label + " - " + str(r.get("strategy", "?")),
              "Session : " + str(r.get("session")) + (f" (signal from {r['signalDate']} close, filled at the open)" if r.get("signalDate") else ""),
              "Run     : " + str(r.get("trigger", "")) + " at " + str(r.get("id", ""))]
     if r.get("targets"): lines.append("Target  : " + ", ".join(f"{t['symbol']} {round(t['weight']*100)}%" for t in r["targets"]))
     if r.get("equity"): lines.append("Equity  : $" + format(int(r["equity"]), ","))
     for x in r.get("results") or []:
         amt = ("$" + format(int(x["notional"]), ",")) if x.get("notional") else ""
-        lines.append(f"  {x.get('symbol','')} {x.get('side') or x.get('action') or ''} {amt} - " + ("ok" if x.get("ok") else "FAILED: " + str(x.get("error", ""))))
+        lines.append(f"  {x.get('symbol','')} {x.get('side') or x.get('action') or ''} {amt} - " + str(x.get("status") or ("submitted" if x.get("ok") else "failed")))
     if r.get("error"): lines.append("Error   : " + str(r["error"]))
     lines += ["", "Alpaca paper account. Educational tool, not investment advice."]
-    subject = ("[Paper] Rebalance executed - " if traded else "[Paper] Auto-rebalance ERROR - ") + str(r.get("strategy", "?")) + " (" + str(r.get("session")) + ")"
+    subject = "[Paper] " + label + " - " + str(r.get("strategy", "?")) + " (" + str(r.get("session")) + ")"
     return subject, "\n".join(lines)
 
 def deliver(event, subject, body, channels=("telegram", "email"), test=False):
@@ -89,7 +89,7 @@ def main():
     alerts = call("/alerts")["alerts"]
     failed = False
     for r in reversed(runs):
-        if not r.get("notified") and not r.get("dry") and r.get("status") in ("traded","error"):
+        if not r.get("notified") and not r.get("dry") and r.get("status") in ("traded","error","failed","review","partial","submitted","filled"):
             if not deliver(r, *describe(r)):
                 failed = True
     for a in reversed(alerts):

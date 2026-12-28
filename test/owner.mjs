@@ -44,6 +44,7 @@ try {
   const versions = JSON.parse(readFileSync("data/versions.json"));
   let config = process.env.LIVE_CFG ? JSON.parse(process.env.LIVE_CFG) :
     {activeStrategy:versions.versions[0],alertStrategies:versions.versions.slice(0,1)};
+  config.revision=1;
   const errors = [];
   page.on("pageerror",e=>errors.push(e.message));
   page.on("dialog",d=>d.type()==="prompt" ? d.accept("Test automatic backup") : d.accept());
@@ -65,7 +66,7 @@ try {
       if (path === "/config" && request.method() === "POST") configWrites++;
       assert.equal((await call("/owner/read",session)).status,200);
       if (path === "/config") {
-        if (body) Object.assign(config,JSON.parse(body));
+        if (body) {assert.equal(JSON.parse(body).revision,config.revision); Object.assign(config,JSON.parse(body)); config.revision++;}
         return route.fulfill({headers:{"access-control-allow-origin":"*"},json:body ? {cfg:config} : config});
       }
       if (path === "/strategy-backup") { backups++; versions.versions=JSON.parse(body).versions; }

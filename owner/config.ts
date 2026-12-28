@@ -1,0 +1,55 @@
+import type {D1Database,KVNamespace} from "@cloudflare/workers-types";
+import {z} from "zod";
+import {params} from "../backup/schema";
+
+type Env={OWNER:D1Database;CONFIG:KVNamespace};
+const strategy=z.object({
+  name:z.string().min(1).max(160).regex(/^[^<>\x00-\x1f]+$/),
+  alert:z.boolean().optional(),
+  params:params.extend({
+    enginePct:z.number().min(0).max(100),
+    anchorKey:z.enum(["jepq","jepi","qyld","schd","bil","adx"]),
+    executeTiming:z.enum(["sameClose","nextOpen"]),
+    rebalance:z.enum(["signal","weekly","monthly","daily"]),
+    rebalanceBand:z.number().min(0).max(100),
+    lookup:z.array(z.object({h:z.number().min(0).max(1),f:z.number().min(0).max(1)})).min(1).max(50)
+  })
+});
+const base=z.object({activeStrategy:strategy.optional(),alertStrategies:z.array(strategy).optional(),
+  activeHistory:z.array(z.unknown()).optional(),activeSince:z.string().optional(),updated:z.string().optional()}).passthrough();
+const change=z.object({revision:z.number().int().nonnegative(),activeStrategy:strategy.optional(),
+  alertStrategies:z.array(strategy).optional()}).strict();
+
+export async function readConfig(env:Env) {
+  const read=()=>env.OWNER.prepare("SELECT body,revision FROM paper_config WHERE id=1").first<{body:string;revision:number}>();
+  let row=await read();
+  if(!row){
+    const raw=await env.CONFIG.get("config");
+    if(!raw) throw Error("Worker configuration unavailable");
+    base.parse(JSON.parse(raw));
+    await env.OWNER.prepare("INSERT OR IGNORE INTO paper_config(id,revision,body) VALUES(1,1,?)").bind(raw).run();
+    row=await read();
+  }
+  if(!row) throw Error("Configuration initialization failed");
+  return {...base.parse(JSON.parse(row.body)),revision:row.revision};
+}
+export async function updateConfig(env:Env,input:unknown){
+  const patch=change.parse(input);
+  const {revision,...cfg}=await readConfig(env);
+  if(patch.revision!==revision) return null;
+  if(patch.alertStrategies) cfg.alertStrategies=patch.alertStrategies;
+  if(patch.activeStrategy && JSON.stringify(patch.activeStrategy)!==JSON.stringify(cfg.activeStrategy)){
+    cfg.activeStrategy=patch.activeStrategy;
+    cfg.activeSince=new Date().toISOString();
+    const history=Array.isArray(cfg.activeHistory)?cfg.activeHistory:[];
+    cfg.activeHistory=[{name:patch.activeStrategy.name,since:cfg.activeSince,executeTiming:patch.activeStrategy.params.executeTiming},...history].slice(0,20);
+  }
+  cfg.updated=new Date().toISOString();
+  const result=await env.OWNER.prepare("UPDATE paper_config SET body=?,revision=revision+1 WHERE id=1 AND revision=?")
+    .bind(JSON.stringify(cfg),revision).run();
+  return result.meta.changes===1?{...cfg,revision:revision+1}:null;
+}
+export async function claimSession(db:D1Database,day:string,revision:number){
+  const r=await db.prepare("INSERT OR IGNORE INTO paper_execution(session,revision) SELECT ?,revision FROM paper_config WHERE id=1 AND revision=?").bind(day,revision).run();
+  if(r.meta.changes!==1) throw Error("Session already reserved or configuration changed. Review orders before proceeding.");
+}

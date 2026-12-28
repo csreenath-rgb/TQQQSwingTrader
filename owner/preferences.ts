@@ -11,7 +11,7 @@ export const settings = z.object({
   alerts: selection, editing: id.nullable(),
   active: z.union([id,z.literal("__current"),z.literal("__worker")]).nullable(),
   defaultVersion: z.union([id,z.literal("__current")]).nullable(),
-  logScale: z.boolean(), chart: z.enum(["equity","alloc","annual","drawdown"])
+  throughLatest: z.boolean().optional(), logScale: z.boolean(), chart: z.enum(["equity","alloc","annual","drawdown"])
 }).strict();
 export const snapshot = z.object({revision:z.number().int().nonnegative(), settings:settings.nullable()}).strict();
 export type Settings = z.infer<typeof settings>;

@@ -337,7 +337,7 @@ def main():
         prev = sstate.get(name, {}); pw_ = prev.get("target", {})
         drift = sum(abs(tgt[k]-pw_.get(k,0)) for k in tgt)
         thr = (float(p.get("rebalanceBand", 5)) / 100) if p.get("rebalance") == "signal" else 0.005
-        changed = drift > thr
+        changed = drift > thr + 1e-10
         head = "Whipsaw → TLT" if tw["whip"] else tw["state"]
         tag = f"{name}  [{int(p['enginePct'])}% engine / {alab} anchor]"
         print(f"[{name}] as of {asof}: {head} (score {tw['h']:.2f}) -> {pctw(tw,alab)}  changed={changed} (drift {drift:.3f} vs threshold {thr:.3f})")
@@ -349,8 +349,8 @@ def main():
             elif _mode == "daily": cadence = "Rebalances every trading day."
             elif _mode == "monthly": cadence = "Rebalances at the start of each month."
             else: cadence = "Rebalances at the start of each week (signal as of the prior Friday close)."
-            subject = f"[Strategy] {name}: REBALANCE → {head} ({pctw(tw,alab)})"
-            body = (f"LEVERAGED ROTATION — REBALANCE SIGNAL\nStrategy: {tag}\nAs of {asof}\n\n"
+            subject = f"[Strategy] {name}: TARGET → {head} ({pctw(tw,alab)})"
+            body = (f"LEVERAGED ROTATION — TARGET CHANGE\nStrategy: {tag}\nAs of {asof}\n\n"
                     f"State : {head}  (hedge score {tw['h']:.2f} / 1.0)\n"
                     f"Target: {pctw(tw,alab)}\nPrev  : {prev_str}\n\nSignals: {bd}\n\n"
                     f"Anchor sleeve = {alab}. {cadence}\n"

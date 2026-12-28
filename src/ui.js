@@ -60,7 +60,7 @@
     qyld: "QYLD — Nasdaq covered call", schd: "SCHD — dividend growth", bil: "BIL — 1-3mo T-bills (cash)", adx: "ADX — Adams Diversified Equity" };
   const DET_LABELS = { both: "ADX & ER (both, selective)", either: "ADX or ER (either)", adx: "ADX only", er: "Efficiency Ratio only" };
   const REBAL_LABELS = { weekly: "Weekly (Fri→Mon)", monthly: "Monthly", daily: "Daily", signal: "Signal-driven (daily eval, trade on drift)" };
-  const TIMING_LABELS = { nextOpen: "Next session's open (realistic — how the live paper account fills)", sameClose: "Same day, ~15 min before the close (live paper: near-close market orders)" };
+  const TIMING_LABELS = { nextOpen: "Next session open estimate", sameClose: "Final close approximation (live uses earlier quotes)" };
   const ACCT_LABELS = { taxable: "Taxable (brokerage)", taxAdvantaged: "Tax-advantaged (IRA/401k)" };
 
   const GROUPS = [
@@ -76,7 +76,7 @@
     { title: "Rebalancing", items: [
       { key: "rebalance", label: "Cadence", type: "select", options: ["weekly", "monthly", "daily", "signal"], optionLabels: REBAL_LABELS },
       { key: "executeTiming", label: "Execution timing", type: "select", options: ["nextOpen", "sameClose"], optionLabels: TIMING_LABELS },
-      { key: "rebalanceBand", label: "Rebalance band", hint: "signal mode: min % change to trade", type: "number", step: 1, suffix: "%" } ] },
+      { key: "rebalanceBand", label: "Rebalance band", hint: "signal mode: sum of absolute weight differences, percentage points", type: "number", step: 1, suffix: "%" } ] },
     { title: "Whipsaw filter (parks engine in TLT)", items: [
       { key: "whipsaw", label: "Enable whipsaw filter", type: "switch" },
       { key: "whipsawDetector", label: "Detector", type: "select", options: ["both", "either", "adx", "er"], optionLabels: DET_LABELS },
@@ -223,9 +223,9 @@
     const safety = p.safetySwitch ? `If <b>VIX</b> &gt; <b>${p.vixThresh}</b>, the SQQQ hedge goes to <b>TLT</b>.` : `VIX safety switch <b>off</b>.`;
     let whip = p.whipsaw ? `<b>Whipsaw filter ON</b> (${p.whipsawDetector}): in choppy markets the entire engine parks in <b>TLT</b>.` : `Whipsaw filter <b>off</b>.`;
     const cadence = p.rebalance === "signal"
-      ? `Evaluated <b>daily</b>; trades only when the target allocation drifts more than <b>${p.rebalanceBand}%</b>`
+      ? `Evaluated <b>daily</b>; trades only when holdings differ from target by more than <b>${p.rebalanceBand}%</b>`
       : `Rebalanced <b>${p.rebalance}</b>`;
-    const timing = p.executeTiming === "sameClose" ? "executed the same day ~15 min before the close (the backtest fills at the closing price; the live paper account fills ~15 min earlier)" : "executed at the next session's open (overnight gap included, like the live account)";
+    const timing = p.executeTiming === "sameClose" ? "modeled at the final close (approximation only, the Worker uses provisional quotes 9–20 minutes earlier)" : "executed at the next session's open (overnight gap included, like the live account)";
     const taxLine = p.accountType === "taxable"
       ? `<b>Taxable account:</b> short-term gains taxed at <b>${p.stRate}%</b>, long-term at <b>${p.ltRate}%</b>, income at <b>${p.incomeRate}%</b>. All performance below is <b>after-tax</b>.`
       : `<b>Tax-advantaged account</b> (IRA/401k) — no taxes modeled.`;
@@ -349,8 +349,8 @@
       mPre: E.metrics(bt.equity, bt.dates, E.seriesReturns(qqqBH), p),
       mQ: E.metrics(qqqDisp, bt.dates, benchRet, p),
       mQpre: E.metrics(qqqBH, bt.dates, E.seriesReturns(qqqBH), p),
-      mT: E.metrics(tqqqDisp, bt.dates, E.seriesReturns(tqqqDisp), p),
-      mTpre: E.metrics(tqqqBH, bt.dates, E.seriesReturns(tqqqBH), p),
+      mT: E.metrics(tqqqDisp, bt.dates, benchRet, p),
+      mTpre: E.metrics(tqqqBH, bt.dates, E.seriesReturns(qqqBH), p),
       qFinalPre: qqqBH[qqqBH.length - 1], tFinalPre: tqqqBH[tqqqBH.length - 1]
     };
   }
@@ -359,13 +359,30 @@
     const t0 = now();
     try {
       const p = readParams();
+      if ($("throughLatest").checked) p.endDate=D.dates.at(-1);
+      const selected=versions.filter(v=>compare.ver[v.id]!==false);
+      const common=Math.max(...[p,...selected.map(v=>({...DEFAULTS,...v.params}))].map(E.warmup));
+      if (!D.dates[common]) throw Error("Insufficient shared history");
+      if(p.startDate<D.dates[common]) p.startDate=D.dates[common];
       const cur = buildRun(p);
-      if (cur.error) { setNL(cur.error, true); const s0 = $("runStamp"); if (s0) s0.textContent = cur.error; return; }
-      const versionRuns = versions.map(v => ({ v, run: buildRun({ ...v.params, startDate: p.startDate, endDate: p.endDate }) })).filter(x => !x.run.error);
-      lastRun = { p, cur, versionRuns };
+      if(cur.error) throw Error(cur.error);
+      const versionRuns = versions.map(v => {
+        const run=buildRun({...DEFAULTS,...v.params,startDate:p.startDate,endDate:p.endDate,initialCapital:p.initialCapital,
+          accountType:p.accountType,stRate:p.stRate,ltRate:p.ltRate,incomeRate:p.incomeRate});
+        if(compare.ver[v.id]!==false && (run.error||run.bt.dates[0]!==cur.bt.dates[0])) throw Error(v.name+" requires more shared history");
+        return {v,run};
+      });
+      $("windowNote").textContent="Chart "+cur.bt.dates[0]+" – "+cur.bt.dates.at(-1)+" · Latest target "+D.dates.at(-1)+" · "+TIMING_LABELS[p.executeTiming]+
+        (cur.taxable?" · Strategy taxes realized gains and income. Benchmarks assume liquidation.":"");
+      $("btnPdf").disabled=$("btnExportMd").disabled=false; $("btnPaperExec").disabled=false;
+      lastRun = { p:{...p,startDate:cur.bt.dates[0],endDate:cur.bt.dates.at(-1)}, cur, versionRuns };
       renderKPIs(cur); renderChart(currentChartType); renderTable(); renderSignal(p); renderVersionChips(); renderCompareSel();
       const s = $("runStamp"); if (s) s.textContent = "Updated " + new Date().toLocaleTimeString() + " · " + Math.round(now() - t0) + " ms";
     } catch (e) {
+      lastRun=null;
+      if(chart) chart.destroy(); chart=null;
+      for(const key of ["kpis","cmpTable","chartNote","windowNote","signalAsOf","sigState","sigScore","sigBreak","sigAlloc","sigRebal","taxNote"]) if($(key)) $(key).textContent="";
+      $("btnPdf").disabled=$("btnExportMd").disabled=true; $("btnPaperExec").disabled=true;
       const s = $("runStamp"); if (s) s.textContent = "Error: " + e.message;
       setNL("Backtest error: " + e.message + " (press F12 → Console for details)", true);
       if (window.console) console.error(e);
@@ -395,7 +412,9 @@
       const ak = lastRun ? lastRun.p.anchorKey : "jepq";
       const ai = AINFO[ak]; if (!ai || !ai.realStart || ai.realStart <= META.start) return;
       const x = c.scales.x; if (!x) return;
-      const px = x.getPixelForValue(ai.realStart);
+      const marker=c.data.labels.indexOf(ai.realStart);
+      if(marker<0)return;
+      const px=x.getPixelForValue(marker);
       if (!px || px < x.left || px > x.right) return;
       const ctx = c.ctx, top = c.chartArea.top, bot = c.chartArea.bottom;
       ctx.save(); ctx.strokeStyle = "#94a3b8"; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
@@ -405,12 +424,6 @@
       ctx.restore();
     }
   };
-  function sampleIdx(n, target) {
-    if (n <= target) return Array.from({ length: n }, (_, i) => i);
-    const step = (n - 1) / (target - 1), out = [];
-    for (let i = 0; i < target; i++) out.push(Math.round(i * step));
-    return out;
-  }
   function alignToDates(masterDates, srcDates, srcVals) {
     const map = new Map(); srcDates.forEach((d, i) => map.set(d, srcVals[i]));
     return masterDates.map(d => map.has(d) ? map.get(d) : null);
@@ -422,7 +435,7 @@
     if (!lastRun) return;
     if (type === "annual") return renderAnnual();
     const { cur, versionRuns, p } = lastRun;
-    const master = cur.bt.dates, idx = sampleIdx(master.length, 800);
+    const master = cur.bt.dates, idx = master.map((_,i)=>i);
     const labels = idx.map(i => master[i]); const pick = arr => idx.map(i => arr[i]);
     const ds = [];
     if (type === "equity" || type === "drawdown") {
@@ -469,6 +482,7 @@
     const years = Object.keys(cur.m.yearReturns);
     const bar = (label, mm, color) => ({ label, data: years.map(y => (mm.yearReturns[y] ?? null) * 100), backgroundColor: color, borderWidth: 0, categoryPercentage: 0.8, barPercentage: 0.9 });
     const sets = [bar("Strategy", cur.m, cssVar("--ink"))];
+    for(const {v,run} of lastRun.versionRuns) if(compare.ver[v.id]!==false) sets.push(bar(v.name,run.m,v.color));
     if (compare.qqq) sets.push(bar("QQQ", cur.mQ, "#64748b"));
     if (compare.tqqq) sets.push(bar("TQQQ", cur.mT, "#cbd5e1"));
     chart = new Chart($("mainChart"), {
@@ -549,7 +563,7 @@
       if (id === "qqq") compare.qqq = el.checked;
       else if (id === "tqqq") compare.tqqq = el.checked;
       else if (id.startsWith("ver:")) compare.ver[id.slice(4)] = el.checked;
-      renderChart(currentChartType); renderTable();
+      run();
     });
   }
   function renderSignal(p) {
@@ -568,10 +582,14 @@
     if (tw.safety) parts.push("<b>VIX safety&rarr;TLT</b>");
     if (tw.vetoed) parts.push("<b>oversold veto</b>");
     $("sigBreak").innerHTML = segs.map(([n, w, c]) => `<span style="color:${c};font-weight:700">${n} ${(w * 100).toFixed(0)}%</span>`).join(" &middot; ") + " &nbsp;|&nbsp; " + parts.join(" &middot; ");
-    let j = i - 1; while (j > 0 && E.dow(D.dates[j + 1]) >= E.dow(D.dates[j])) j--;
-    const prev = E.targetWeights(j, ind, D, p);
-    const drift = Math.abs(prev.tqqq - tw.tqqq) + Math.abs(prev.sqqq - tw.sqqq) + Math.abs(prev.tlt - tw.tlt) + Math.abs(prev.jepq - tw.jepq);
-    $("sigRebal").innerHTML = drift > 0.005 ? `<span style="color:var(--red)">&#9679; Rebalance signalled</span>` : `<span style="color:var(--green)">&#9679; No change needed</span>`;
+    const delta=E.targetChange(E.targetWeights(i-1,ind,D,p),tw,p);
+    let note="Target change since prior close "+pct(delta.drift)+" · Alert threshold "+pct(delta.threshold);
+    if(snapshot && snapshot.equity>0 && Array.isArray(snapshot.positions)){
+      const held=Object.fromEntries(snapshot.positions.map(x=>[x.symbol,x.market_value/snapshot.equity]));
+      const drift=E.weightDrift(held,{TQQQ:tw.tqqq,SQQQ:tw.sqqq,TLT:tw.tlt,[aLab]:tw.jepq});
+      note+=" · Holdings vs preview "+pct(drift)+" as of "+snapshot.time;
+    }else note+=" · Holdings drift unavailable";
+    $("sigRebal").textContent=note;
   }
 
   function renderVersionChips() {
@@ -583,7 +601,7 @@
       versions = versions.filter(v => v.id !== b.dataset.del);
       delete compare.ver[b.dataset.del];
       if (editingVersionId === b.dataset.del) { editingVersionId = null; $("btnUpdate").style.display = "none"; }
-      persist(); backup?.change(); run();
+      persist(); backup?.change(); run(); checkAlignment?.(); checkAlignment?.(); checkAlignment?.(); checkAlignment?.();
     });
     renderDashDefault();
     const pas = $("paperActiveSel");
@@ -690,7 +708,7 @@
     return rows;
   }
   function buildMd() {
-    const p = readParams(), sum = ($("summary").textContent || "").trim();
+    const p = lastRun.p, sum = ($("summary").textContent || "").trim();
     const tbl = rows => rows.map(r => "| " + r[0] + " | " + r[1] + " |").join("\n");
     return "# Leveraged Rotation Strategy - configuration\n\n_Generated " + new Date().toLocaleString() + " from the dashboard._\n\n## Plain-English rules\n\n" + sum +
       "\n\n## Parameters\n\n| Setting | Value |\n|---|---|\n" + tbl(reportRows(p)) +
@@ -704,7 +722,7 @@
   }
   function savePDF() {
     const w = window.open("", "_blank"); if (!w) { setNL("Pop-up blocked - allow pop-ups to save as PDF.", true); return; }
-    const p = readParams();
+    const p = lastRun.p;
     const tbl = rows => "<table>" + rows.map(r => "<tr><td><b>" + r[0] + "</b></td><td>" + r[1] + "</td></tr>").join("") + "</table>";
     const html = "<h1>Leveraged Rotation Strategy</h1><p style='color:#666'>Generated " + new Date().toLocaleString() + "</p>" +
       "<h2>Plain-English rules</h2><p>" + ($("summary").innerHTML || "") + "</p>" +
@@ -781,27 +799,51 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   function targetsForParams(p) {
     const run = buildRun(p); if (run.error) return [];
     const tw = E.targetWeights(D.dates.length - 1, run.bt.ind, D, p);
-    return [["TQQQ", tw.tqqq], ["SQQQ", tw.sqqq], ["TLT", tw.tlt], [ALABEL(p.anchorKey), tw.jepq]].filter(x => x[1] > 0.001).map(x => ({ symbol: x[0], weight: +x[1].toFixed(4) }));
+    return [["TQQQ", tw.tqqq], ["SQQQ", tw.sqqq], ["TLT", tw.tlt], [ALABEL(p.anchorKey), tw.jepq]].filter(x => x[1] > 0).map(x => ({ symbol: x[0], weight: x[1] }));
   }
   function currentTargets() { return lastRun ? targetsForParams(readParams()) : []; }
-  function paperActiveParams() {
-    const id = paperCfg.activeId;
-    const latest = D.dates[D.dates.length - 1];
-    if (id && id !== "__current" && id !== "__worker") { const v = versions.find(x => x.id === id); if (v) return { name: v.name, params: { ...DEFAULTS, ...v.params, endDate: latest } }; }
-    // Not chosen on this device (or the Worker option picked): follow the Worker's active strategy, so the manual
-    // button, the overlay and the scheduled rebalance all use the same strategy.
-    if ((!id || id === "__worker") && workerActive) return { name: workerActive.name, params: { ...DEFAULTS, ...workerActive.params, endDate: latest } };
-    return { name: "Current controls", params: readParams() };
+  let revision=null, snapshot=null;
+  function localSelection(){
+    const id=paperCfg.activeId;
+    if(!id||id==="__worker")return workerActive;
+    if(id==="__current")return {name:"Current controls",params:readParams()};
+    return versions.find(x=>x.id===id);
+  }
+  function discrepancy(){
+    const a=localSelection();
+    if(!workerActive)return "";
+    if(!a)return "Local selection missing. Review the active strategy.";
+    const differs=b=>!b||b.name!==workerActive.name||Object.keys(workerActive.params).some(k=>!["startDate","endDate"].includes(k)&&JSON.stringify(b.params[k])!==JSON.stringify(workerActive.params[k]));
+    if(differs(a))return "Local selection differs from the Worker. Review before submitting.";
+    const remote=backup?.remote?.();
+    const saved=a.id?a:versions.find(x=>x.name===a.name);
+    if(saved&&differs(saved))return "Local saved version differs from Worker.";
+    if(saved&&remote&&differs(remote.find(x=>x.id===saved.id)))return "GitHub version missing or different from Worker.";
+    return "";
+  }
+  function acceptConfig(cfg){
+    if(revision!=null&&cfg.revision<revision)return cfg;
+    revision=cfg.revision;
+    workerActive=cfg.activeStrategy||null;
+    workerActiveSince=cfg.activeSince||cfg.updated||null;
+    renderPaperActiveSel();
+    return cfg;
+  }
+  function paperActiveParams(){
+    return workerActive&&{name:workerActive.name,params:{...DEFAULTS,...workerActive.params,endDate:D.dates.at(-1)}};
   }
   async function pushActiveStrategy() {
-    const a = paperActiveParams();
+    const a = localSelection(); if(!a)return;
     if (!paperCfg.url) { setPaperStatus("Active strategy set locally: " + a.name + ". Connect the Worker to auto-apply to scheduled rebalancing.", false); return; }
-    try { await paperFetch("/config", { method: "POST", body: JSON.stringify({ activeStrategy: { name: a.name, params: a.params } }) }); workerActive = { name: a.name, params: a.params }; workerActiveSince = new Date().toISOString(); setPaperStatus("Active strategy saved to Worker: " + a.name + " — used by the manual button and the scheduled rebalance."); }
+    try { await paperFetch("/config", { method: "POST", body: JSON.stringify({ activeStrategy: { name: a.name, params: a.params } }) }); setPaperStatus("Active strategy saved to Worker: " + a.name + " — used by the manual button and the scheduled rebalance."); }
     catch (e) { setPaperStatus("Set locally; couldn't reach Worker: " + e.message, true); }
   }
   let checkAlignment, refreshDelivery;
   async function paperFetch(path, opts) {
-    if (path === "/config") return checkAlignment(opts ? () => workerRequest(path, opts) : undefined);
+    if (path === "/config") return checkAlignment(opts ? async () => {
+      const result=await workerRequest(path,{...opts,body:JSON.stringify({...JSON.parse(opts.body),revision})});
+      acceptConfig(result.cfg); return result;
+    } : undefined);
     return workerRequest(path, opts);
   }
   async function workerRequest(path, opts) {
@@ -820,11 +862,15 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   async function paperConnect() {
     setPaperStatus("Connecting&hellip;");
     try {
+      snapshot=null;
+      if(lastRun)renderSignal(lastRun.p);
       const d = await paperFetch("/account");
+      snapshot={...d,time:new Date().toLocaleTimeString()};
+      if(lastRun)renderSignal(lastRun.p);
       let div = null;   // dividends paid (Yahoo) vs credited (Alpaca), since the account started
       try {
         const h = d.history || {}, k = (h.equity || []).findIndex(v => v > 0);
-        if (k >= 0) {
+        if (k >= 0 && workerActive) {
           const since = new Date(h.timestamp[k] * 1000).toLocaleDateString("en-CA", { timeZone: "America/New_York" });
           const ak = String(paperActiveParams().params.anchorKey || "jepq").toUpperCase();
           div = await paperFetch("/dividends?since=" + since + "&symbols=TQQQ,SQQQ,TLT,QQQ," + ak);
@@ -840,17 +886,16 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     catch (e) { setPaperStatus("Couldn't reach the worker: " + e.message + ". (Live trading works on the hosted site; this in-app preview can't reach external services.)", true); }
   }
   async function paperExecute() {
+    if(!lastRun||!await checkAlignment()||!workerActive||discrepancy())return setPaperStatus(discrepancy()||"Verify the Worker strategy first.",true);
     const active = paperActiveParams();
     const targets = targetsForParams(active.params);
     if (!targets.length) { setPaperStatus("Run a backtest first.", true); return; }
     if (!window.confirm("Rebalance your Alpaca PAPER account to “" + active.name + "”: " + targets.map(t => t.symbol + " " + Math.round(t.weight * 100) + "%").join(", ") + " ?")) return;
     setPaperStatus("Submitting orders&hellip;");
     try {
-      const band = (active.params.rebalance === "signal") ? ((active.params.rebalanceBand != null ? +active.params.rebalanceBand : 5) / 100) : 0;
-      const r = await paperFetch("/rebalance", { method: "POST", body: JSON.stringify({ targets, band }) });
+      const r = await paperFetch("/rebalance", { method: "POST", body: JSON.stringify({ targets, revision, asOf:D.dates.at(-1) }) });
       if (r.skipped) { setPaperStatus("Already within the " + Math.round((r.band || 0) * 100) + "% band (drift " + (Math.round((r.drift || 0) * 1000) / 10) + "%) — no orders placed.", false); renderPaperResult({ results: [] }); return; }
-      const okN = r.results.filter(x => x.ok).length, bad = r.results.filter(x => !x.ok);
-      setPaperStatus("Rebalanced: " + okN + " order(s) ok" + (bad.length ? "; " + bad.length + " failed" : "") + (r.canceled ? "; cancelled " + r.canceled + " stale order(s) first" : "") + ".", bad.length > 0);
+      setPaperStatus("Broker status — "+r.status,!["balanced","filled"].includes(r.status));
       renderPaperResult(r);
       setTimeout(paperConnect, 1500);
     } catch (e) { setPaperStatus("Rebalance failed: " + e.message, true); renderPaperResult({ results: [{ symbol: "(request)", error: e.message, ok: false }] }); }
@@ -859,7 +904,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     const host = $("paperResult"); if (!host) return;
     const res = r.results || [];
     if (!res.length) { host.innerHTML = ""; return; }
-    const rows = res.map(x => "<tr><td style='text-align:left'>" + (x.symbol || "") + "</td><td style='text-align:left'>" + (x.action || x.side || "") + "</td><td>" + (x.notional != null ? money(x.notional) : "&mdash;") + "</td><td style='font-weight:700;color:" + (x.ok ? "var(--green)" : "var(--red)") + "'>" + (x.ok ? "ok" : "FAILED") + "</td><td style='text-align:left;color:var(--red)'>" + (x.error || "") + "</td></tr>").join("");
+    const rows = res.map(x => "<tr><td style='text-align:left'>" + (x.symbol || "") + "</td><td style='text-align:left'>" + (x.action || x.side || "") + "</td><td>" + (x.notional != null ? money(x.notional) : "&mdash;") + "</td><td style='font-weight:700;color:" + (x.status==="filled" ? "var(--green)" : "var(--red)") + "'>" + (x.status || "unverified") + "</td><td style='text-align:left;color:var(--red)'>" + (x.error || "") + "</td></tr>").join("");
     host.innerHTML = "<div class='callout" + (res.some(x => !x.ok) ? " warn" : "") + "' style='margin-top:10px'><b>Order results</b>" + (r.canceled ? " &middot; cancelled " + r.canceled + " stale order(s) first" : "") +
       "<div class='scroll-x' style='margin-top:6px'><table class='cmp'><thead><tr><th style='text-align:left'>Symbol</th><th style='text-align:left'>Side</th><th>Amount</th><th>Status</th><th style='text-align:left'>Detail</th></tr></thead><tbody>" + rows + "</tbody></table></div></div>";
   }
@@ -917,9 +962,9 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
       // with the strategy's own execution timing. Before that day the account was trading a different strategy, so
       // replaying today's strategy over the whole history would not describe this account.
       const lines = [];
-      const i0 = eq.findIndex(v => v > 0), start = labels[i0], end = D.dates[D.dates.length - 1];
-      const idx = {}; D.dates.forEach((x, k) => idx[x] = k);
-      const lastA = [...eq].reverse().find(v => v > 0);
+      const idx = {}; D.dates.forEach((x,k)=>idx[x]=k);
+      const common=(v,k)=>v>0&&idx[labels[k]]!=null;
+      const i0=eq.findIndex(common), start=labels[i0], final=eq.findLastIndex(common), end=labels[final], lastA=eq[final];
       // Dividends: if Alpaca paper credited none of the distributions paid while the account existed, the benchmark
       // and simulated lines use price-only returns (what this account can actually earn). Signals are unaffected.
       let PXD = null, divLine = "";
@@ -932,15 +977,15 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
         const isCredited = x => div.credited.some(c => c.symbol === x.symbol && c.date >= x.exDate && c.date <= plus(x.exDate, 21));
         const miss = dist.filter(x => !isCredited(x)), pending = miss.filter(x => plus(x.exDate, 21) >= today);
         const sum = arr => { const m = {}; arr.forEach(x => m[x.symbol] = (m[x.symbol] || 0) + 1); return Object.keys(m).map(s => s + " ×" + m[s]).join(", "); };
-        if (miss.length) PXD = priceOnly(miss, paperActiveParams().params.anchorKey);
+        if (miss.length && workerActive) PXD = priceOnly(miss, paperActiveParams().params.anchorKey);
         divLine = "Dividends since " + div.since + ": Alpaca credited " + (dist.length - miss.length) + " of " + dist.length + " distributions (" + money(div.credited.reduce((s, x) => s + (x.amount || 0), 0)) + ")" +
           (miss.length ? "; <b>not credited</b>: " + sum(miss) + (pending.length ? " (" + pending.length + " recent — may still be paid)" : "") + ", so the simulated and buy-and-hold lines use price-only returns for those." : "; lines use total return.");
       } else if (div && div.error) divLine = "Dividend check unavailable (" + div.error + ") — deploy the updated Worker (npx wrangler deploy).";
-      if (i0 >= 0 && start && idx[start] != null) {
-        const head = ["Since " + start + ": actual " + pct(lastA / eq[i0] - 1)];
+      if (start && workerActive && idx[start] != null) {
+        const head = [start+" through "+end+" · actual " + pct(lastA / eq[i0] - 1)];
         for (const [sym, label, color] of [["tqqq", "TQQQ buy & hold", "#94a3b8"], ["qqq", "QQQ buy & hold", "#64748b"]]) {
           const S = (PXD && PXD[sym + "_px"]) || D[sym], base = S[idx[start]];
-          const ser = labels.map((x, k) => (k >= i0 && idx[x] != null) ? eq[i0] * S[idx[x]] / base : null);
+          const ser = labels.map((x, k) => (k >= i0 && k<=final && idx[x] != null) ? eq[i0] * S[idx[x]] / base : null);
           datasets.push({ label, data: ser, borderColor: color, borderWidth: 1.2, pointRadius: 0, tension: 0, fill: false, spanGaps: true });
           const last = [...ser].reverse().find(v => v != null); if (last) head.push(label.split(" ")[0] + " " + pct(last / eq[i0] - 1));
         }
@@ -950,7 +995,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
         let j0 = i0;
         if (sinceDay) { const k = labels.findIndex((x, n) => n >= i0 && x >= sinceDay); if (k >= 0) j0 = Math.max(i0, k - 1); }   // start at the prior close
         const sStart = labels[j0];
-        if (idx[sStart] != null && sStart < end) {
+        if ((!sinceDay||sinceDay<=end)&&eq[j0]>0&&idx[sStart]!=null&&sStart<end) {
           const simP = { ...a.params, startDate: sStart, endDate: end, initialCapital: eq[j0], accountType: "taxAdvantaged", tradingCostBps: 0 };
           const bt = E.runBacktest(PXD ? { ...D, ...PXD } : D, simP);
           if (PXD && !bt.error) {   // what the dividends would have been worth over the same window
@@ -960,17 +1005,17 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
           if (!bt.error) {
             const byDate = {}; bt.dates.forEach((x, k) => byDate[x] = bt.equity[k]);
             const sim = labels.map(x => byDate[x] != null ? byDate[x] : null);
-            datasets.splice(1, 0, { label: "Simulated: " + a.name, data: sim, borderColor: "#6366f1", borderDash: [5, 4], borderWidth: 1.6, pointRadius: 0, tension: 0, fill: false, spanGaps: true });
-            const lastS = [...sim].reverse().find(v => v != null);
-            if (lastS) lines.push("Since " + sStart + " (" + a.name + " active): actual " + pct(lastA / eq[j0] - 1) + " vs simulated " + pct(lastS / eq[j0] - 1) +
-              " (pretax, no costs, " + (sameDay ? "same-day fills near the close" : "next-open fills") + ")" + (j0 > i0 ? ". Before " + sStart + " the account was trading a different strategy." : "."));
+            datasets.splice(1, 0, { label: "Simulated "+(sameDay?"(close approximation) ":"")+a.name, data: sim, borderColor: "#6366f1", borderDash: [5, 4], borderWidth: 1.6, pointRadius: 0, tension: 0, fill: false, spanGaps: true });
+            const lastS = sim[final];
+            if (lastS) lines.push(sStart + " through "+end+" (" + a.name + " active): actual " + pct(lastA / eq[j0] - 1) + " vs simulated " + pct(lastS / eq[j0] - 1) +
+              " (pretax, no costs, " + (sameDay ? "final close approximation" : "next-open fills") + ")" + (j0 > i0 ? ". Before " + sStart + " the account was trading a different strategy." : "."));
           }
         }
       }
       if (divLine) lines.push(divLine);
       // Estimated taxes on the account's REAL fills (FIFO lots), at the active strategy's rates. The paper account
       // never pays them, so the after-tax line subtracts the tax owed on gains realized so far.
-      if (fills && Array.isArray(fills.fills) && fills.fills.length && i0 >= 0) {
+      if (workerActive && fills && Array.isArray(fills.fills) && fills.fills.length && i0 >= 0) {
         const tp = paperActiveParams().params;
         const credited = (div && Array.isArray(div.credited)) ? div.credited.map(x => ({ date: x.date, amount: x.amount })) : [];
         const tx = E.fifoTax(fills.fills, { stRate: tp.stRate, ltRate: tp.ltRate, incomeRate: tp.incomeRate, income: credited });
@@ -979,7 +1024,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
         const at = eq.map((v, k) => (k >= i0 && v > 0) ? v - owed[k] : null);
         datasets.splice(1, 0, { label: "Actual after-tax (estimated)", data: at, borderColor: "#dc2626", borderDash: [2, 3], borderWidth: 1.6, pointRadius: 0, tension: 0, fill: false, spanGaps: true });
         const yrs = Object.keys(tx.years).sort().map(y => { const r = tx.years[y]; return y + ": " + money(r.tax) + " (short-term gains " + money(r.st) + " @" + (tp.stRate != null ? tp.stRate : 35) + "%, long-term " + money(r.lt) + " @" + (tp.ltRate != null ? tp.ltRate : 15) + "%" + (r.income ? ", dividends " + money(r.income) : "") + ")"; }).join(" · ");
-        const lastAT = [...at].reverse().find(v => v != null);
+        const lastAT = at[final];
         lines.push("Estimated tax on actual trades (first-in first-out, realized gains): " + yrs + ". After-tax actual since " + start + ": " + pct(lastAT / eq[i0] - 1) + " vs " + pct(lastA / eq[i0] - 1) + " pretax" +
           (tx.carryForward.st < 0 || tx.carryForward.lt < 0 ? "; loss carried forward " + money(-(tx.carryForward.st + tx.carryForward.lt)) : "") +
           ". Wash sales, state tax and unrealized gains are not included" + (tx.unmatched > 1 ? "; " + money(tx.unmatched) + " of sales had no matching buy in the fill history" : "") + ".");
@@ -997,12 +1042,12 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
       "<div class='ctl'><label>Worker URL</label><input id='paperUrl' placeholder='https://your-worker.workers.dev' style='width:230px'></div>" +
       "<div class='ctl'><label>Owner token for enrollment</label><input type='password' autocomplete='off' id='paperToken' placeholder='Only for first setup' style='width:230px'></div>" +
       "<div class='ctl'><label>Active strategy <span class='hint'>(paper &amp; auto-rebalance)</span></label><select id='paperActiveSel' style='width:230px'></select></div>" +
-      "<div class='btn-row'><button class='btn' id='btnPaperConnect'>Save &amp; connect</button><button class='btn primary' id='btnPaperExec'>Rebalance paper account to current target</button><button class='btn' id='btnPaperHistory'>Trade history</button><button class='btn ghost' id='btnPaperDry'>Preview scheduled trade (dry run)</button><button class='btn ghost' id='btnPaperNotify'>Send test notification</button></div>" +
+      "<div class='btn-row'><button class='btn' id='btnPaperConnect'>Save &amp; connect</button><button class='btn primary' id='btnPaperExec'>Rebalance to Worker strategy at prior close</button><button class='btn' id='btnPaperHistory'>Trade history</button><button class='btn ghost' id='btnPaperDry'>Preview scheduled trade (dry run)</button><button class='btn ghost' id='btnPaperNotify'>Send test notification</button></div>" +
       "<div class='nl-status' id='paperStatus'></div><div id='paperResult'></div><div id='paperHistory'></div><div id='paperAccount' style='margin-top:10px'></div><div id='paperRuns' style='margin-top:10px'></div>";
     $("paperUrl").value = paperCfg.url || ""; $("paperToken").value = paperCfg.token || "";
     const pas = $("paperActiveSel");
     if (pas) { renderPaperActiveSel(); pas.onchange = () => { paperCfg.activeId = pas.value; savePaperCfg(); if (pas.value !== "__worker") pushActiveStrategy(); else setPaperStatus("Following the Worker's active strategy: " + (workerActive ? workerActive.name : "—")); }; }
-    $("btnPaperConnect").onclick = () => { paperCfg.url = $("paperUrl").value.trim(); paperCfg.token = $("paperToken").value.trim(); savePaperCfg(); checkAlignment(); paperConnect(); backup?.retry(); };
+    $("btnPaperConnect").onclick = () => { revision=null; workerActive=null; snapshot=null; paperCfg.url = $("paperUrl").value.trim(); paperCfg.token = $("paperToken").value.trim(); savePaperCfg(); checkAlignment().then(()=>paperConnect()); backup?.retry(); };
     $("btnPaperExec").onclick = paperExecute;
     $("btnPaperHistory").onclick = paperHistory;
     $("btnPaperDry").onclick = paperDryRun;
@@ -1013,7 +1058,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     "error": "ERROR", "dry-run": "Preview", "not-a-trading-day": "Market closed today", "already-ran": "Already ran today",
     "outside-window": "Waiting for the near-close window", "same-day-strategy": "Same-day strategy (trades near the close)", "not-same-day-strategy": "Not a same-day strategy" };
   const activeTiming = () => (workerActive && workerActive.params && workerActive.params.executeTiming === "sameClose")
-    ? "same-day strategy: trades ~15 min before the close (market orders fill immediately)"
+    ? "same-day strategy: trades ~15 min before the close (fill subject to broker confirmation)"
     : "weekdays before the open (signal from the prior close, fills at the open)";
   const fmtTargets = t => (t || []).map(x => x.symbol + " " + Math.round(x.weight * 100) + "%").join(", ");
   async function paperRuns() {
@@ -1022,7 +1067,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
       const runs = ((await paperFetch("/runs")).runs || []).slice(0, 8);
       if (!runs.length) { host.innerHTML = "<div class='legend-note'>Automated rebalancing (Cloudflare scheduler): no runs logged yet. Active strategy timing: " + activeTiming() + ".</div>"; return; }
       const rows = runs.map(r => "<tr><td style='text-align:left'>" + r.session + "</td><td style='text-align:left;font-weight:600;color:" + (r.status === "error" ? "var(--red)" : r.status === "traded" ? "var(--green)" : "var(--muted)") + "'>" + (RUN_LABEL[r.status] || r.status) + "</td><td style='text-align:left'>" + (r.strategy || "") + "</td><td style='text-align:left'>" + fmtTargets(r.targets) + "</td><td style='text-align:left'>" +
-        (r.error ? "<span style='color:var(--red)'>" + r.error + "</span>" : (r.results && r.results.length ? r.results.map(x => x.symbol + " " + (x.side || x.action || "") + (x.notional ? " " + money(x.notional) : "") + (x.ok ? "" : " (failed)")).join("; ") : (r.drift != null ? "drift " + (Math.round(r.drift * 1000) / 10) + "%" : ""))) + "</td></tr>").join("");
+        (r.error ? "<span style='color:var(--red)'>" + r.error + "</span>" : (r.results && r.results.length ? r.results.map(x => x.symbol + " " + (x.side || x.action || "") + (x.notional ? " " + money(x.notional) : "") + (" ("+(x.status || (x.ok?"submitted":"failed"))+")")).join("; ") : (r.drift != null ? "drift " + (Math.round(r.drift * 1000) / 10) + "%" : ""))) + "</td></tr>").join("");
       host.innerHTML = "<div class='legend-note' style='margin-bottom:4px'><b>Automated runs</b> &mdash; Cloudflare scheduler; active strategy timing: " + activeTiming() + ".</div>" +
         "<div class='scroll-x'><table class='cmp'><thead><tr><th style='text-align:left'>Session</th><th style='text-align:left'>Outcome</th><th style='text-align:left'>Strategy</th><th style='text-align:left'>Target</th><th style='text-align:left'>Orders / detail</th></tr></thead><tbody>" + rows + "</tbody></table></div>";
     } catch (e) { host.innerHTML = "<div class='legend-note'>Automation log unavailable (" + e.message + "). Deploy the updated Worker (<code>npx wrangler deploy</code>) to enable the Cloudflare scheduler.</div>"; }
@@ -1053,10 +1098,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     if (!paperCfg.url || (!paperCfg.token && !ownerSession())) return;
     refreshDelivery();
     try {
-      const conf = await paperFetch("/config");
-      workerActive = (conf.activeStrategy && conf.activeStrategy.params) ? conf.activeStrategy : null;
-      workerActiveSince = conf.activeSince || conf.updated || null;   // older Workers only stored "updated"
-      renderPaperActiveSel();
+      await paperFetch("/config");
       let dv = null; try { dv = localStorage.getItem("lrs_default_version"); } catch (e) {}
       if (workerActive && !dv && !keepControls && !ownerSession()) {
         params = { ...DEFAULTS, ...structuredClone(workerActive.params), endDate: D.dates[D.dates.length - 1] };
@@ -1069,8 +1111,8 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
 
   function init() {
     checkAlignment = StrategyBackup.monitor(
-      () => workerRequest("/config", { cache: "no-store", signal: AbortSignal.timeout(15000) }),
-      () => !!(paperCfg.url && (paperCfg.token || ownerSession()))
+      async () => acceptConfig(await workerRequest("/config", { cache: "no-store", signal: AbortSignal.timeout(15000) })),
+      () => !!(paperCfg.url && (paperCfg.token || ownerSession())), discrepancy
     );
     $("dataBadge").innerHTML = `${META.start} &rarr; ${META.end} &middot; ${META.n.toLocaleString()} days &middot; ${META.source}`;
     $("envNote").innerHTML = (window.cowork && window.cowork.askClaude) ? "AI plain-English editing: ON" : "AI editing off — using built-in parser";
@@ -1090,6 +1132,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     $("importVersFile").addEventListener("change", importFile);
     $("btnExportMd").onclick = exportMarkdown;
     $("btnPdf").onclick = savePDF;
+    $("throughLatest").onchange=run;
     $("logScale").addEventListener("change", () => renderChart(currentChartType));
     document.querySelectorAll("#chartTabs .tab").forEach(t => t.onclick = () => renderChart(t.dataset.chart));
     run();
@@ -1112,7 +1155,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
         params: readParams(), theme: document.body.classList.contains("dark") ? "dark" : "light",
         auto: $("backupAuto").checked, compare, alerts: alertSel(), editing: editingVersionId || null,
         active: paperCfg.activeId || null, defaultVersion: localStorage.getItem("lrs_default_version"),
-        logScale: $("logScale").checked, chart: currentChartType
+        throughLatest: $("throughLatest").checked, logScale: $("logScale").checked, chart: currentChartType
       }),
       apply(value) {
         params = value.params; prevAnchor = params.anchorKey;
@@ -1126,6 +1169,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
         saveAlertSel(value.alerts);
         paperCfg.activeId = value.active;
         currentChartType = value.chart;
+        $("throughLatest").checked=!!value.throughLatest;
         $("logScale").checked = value.logScale;
         backup.setEnabled(value.auto);
         applyTheme(value.theme === "dark");

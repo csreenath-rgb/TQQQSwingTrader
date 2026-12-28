@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Append fresh Yahoo Finance bars to data/strategy_data.json so the static dashboard always shows
+Reconcile recent Yahoo Finance bars to data/strategy_data.json so the static dashboard always shows
 current data. The historical (proxy-spliced) portion is kept intact; only real recent bars are
-appended (all funds exist now, so no proxy is needed). New bars are scaled to the existing
+refreshed (all funds exist now, so no proxy is needed). New bars are scaled to the existing
 dividend-adjustment basis at the last common date so returns stay continuous. Stdlib only.
 Run daily after close via .github/workflows/refresh-data.yml.
 """
-import os, sys, json, time, urllib.request
+import math, os, sys, json, time, urllib.request
 import datetime as dt
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("DATA_FILE") or os.path.join(HERE, "..", "data", "strategy_data.json")
@@ -20,7 +20,7 @@ def yahoo(ticker, ohlc=False, days=DAYS):
     with urllib.request.urlopen(req, timeout=45) as r:
         j = json.load(r)
     res = j["chart"]["result"][0]; ts = res["timestamp"]; q = res["indicators"]["quote"][0]
-    adj = res["indicators"].get("adjclose", [{}])[0].get("adjclose") or q["close"]
+    adj = q["close"] if ticker=="^VIX" else res["indicators"]["adjclose"][0]["adjclose"]
     def m(a): return {dt.datetime.utcfromtimestamp(t).strftime("%Y-%m-%d"): a[i]
                       for i, t in enumerate(ts) if i < len(a) and a[i] is not None}
     out = {"adj": m(adj)}
@@ -33,36 +33,52 @@ def main():
     SQ = yahoo("SQQQ", ohlc=True); TL = yahoo("TLT", ohlc=True); QQ = yahoo("QQQ")
     anc = {"jepq": "JEPQ", "jepi": "JEPI", "qyld": "QYLD", "schd": "SCHD", "bil": "BIL", "adx": "ADX"}
     ANC = {k: yahoo(t)["adj"] for k, t in anc.items()}
-    new = sorted(x for x in T["adj"] if x > last and x in V["adj"] and x in T["high"])
-    if not new:
-        print("No new bars since", last, "- nothing to do."); return
-    def push(arr, src):
-        ref = src.get(last); base = arr[-1]
-        r = (base / ref) if (ref not in (None, 0)) else 1.0   # rescale to existing adj basis
-        for x in new:
-            v = src.get(x)
-            arr.append(round(float((v * r) if v is not None else arr[-1]), 4))
-    push(d["tqqq"], T["adj"]); push(d["tqqq_high"], T["high"]); push(d["tqqq_low"], T["low"]); push(d["tqqq_close"], T["close"])
-    push(d["sqqq"], SQ["adj"]); push(d["tlt"], TL["adj"]); push(d["qqq"], QQ["adj"]); push(d["vix"], V["adj"])
-    for k in anc: push(d["anchors"][k], ANC[k])
-    push(d["jepq"], ANC["jepq"])  # top-level jepq mirrors anchors.jepq
-    # Opening prices (for next-open fills in the backtest): stored on the dataset's own adjusted basis as
-    # adjusted close x same-day (open / close), so they can never drift from the close series' dividend basis.
-    for key, ser, src in (("tqqq_open", "tqqq", T), ("sqqq_open", "sqqq", SQ), ("tlt_open", "tlt", TL)):
-        if key not in d: continue
-        for k, x in enumerate(new):
-            base = d[ser][len(d[ser]) - len(new) + k]; o = src["open"].get(x); c = src["close"].get(x)
-            d[key].append(round(base * (o / c), 4) if (o and c) else base)
-    d["dates"].extend(new)
-    d["meta"]["end"] = d["dates"][-1]; d["meta"]["n"] = len(d["dates"]); d["meta"]["fetched"] = dt.date.today().isoformat()
-    L = len(d["dates"])
-    for k in ("tqqq", "sqqq", "jepq", "tlt", "qqq", "vix", "tqqq_high", "tqqq_low", "tqqq_close", "tqqq_open", "sqqq_open", "tlt_open"):
-        if k in d: assert len(d[k]) == L, (k, len(d[k]), L)
-    for k in d["anchors"]:
-        assert len(d["anchors"][k]) == L, ("anchor " + k, len(d["anchors"][k]), L)
-    json.dump(d, open(DATA, "w"), separators=(",", ":"))
+    reconcile(d, T, V, SQ, TL, QQ, ANC)
+    json.dump(d, open(DATA,"w"), separators=(",",":"))
     write_tail(d)
-    print(f"Appended {len(new)} bar(s): {new[0]}..{new[-1]}; n={L}; end={d['meta']['end']}")
+    print("Reconciled", d["meta"]["quality"])
+
+
+def reconcile(d, T, V, SQ, TL, QQ, ANC):
+    dates = d["dates"]
+    if dates != sorted(set(dates)) or len(dates)<2:
+        raise ValueError("Invalid stored calendar")
+    cut = max(0, len(dates)-41)
+    ref = dates[cut]
+    sessions = sorted(set(dates[cut:]) | {x for s in (T, QQ, SQ, TL) for x in s["adj"] if x>=ref})
+    def value(series, x):
+        v = series.get(x)
+        if not isinstance(v,(float,int)) or not math.isfinite(v) or v<=0:
+            raise ValueError("Missing or invalid bar on "+x)
+        return v
+    def replace(arr, series, ratio=None):
+        if len(arr)!=len(dates):
+            raise ValueError("Unequal series lengths")
+        scale = arr[cut]/value(series,ref) if ratio is None else ratio
+        return arr[:cut]+[round(value(series,x)*scale, 6) for x in sessions]
+    updates = {}
+    for name,s in (("tqqq",T),("sqqq",SQ),("tlt",TL),("qqq",QQ),("vix",V)):
+        updates[name]=replace(d[name],s["adj"],1 if name=="vix" else None)
+        if name in ("tqqq","sqqq","tlt"):
+            key=name+"_open"
+            if len(d[key])!=len(dates):
+                raise ValueError("Unequal open series")
+            updates[key]=d[key][:cut]+[round(updates[name][cut+i]*value(s["open"],x)/value(s["close"],x),6)
+                                        for i,x in enumerate(sessions)]
+    ratio=d["tqqq_close"][cut]/value(T["close"],ref)
+    for key in ("high","low","close"):
+        updates["tqqq_"+key]=replace(d["tqqq_"+key],T[key],ratio)
+    for x in sessions:
+        if not T["low"][x]<=T["close"][x]<=T["high"][x] or not T["low"][x]<=T["open"][x]<=T["high"][x]:
+            raise ValueError("Invalid TQQQ range on "+x)
+    anchors={k:replace(arr,ANC[k]) for k,arr in d["anchors"].items()}
+    updates["jepq"]=anchors["jepq"][:]
+    for arr in [*updates.values(),*anchors.values()]:
+        if not all(math.isfinite(x) and x>0 for x in arr):
+            raise ValueError("Invalid price")
+    d.update(updates,anchors=anchors,dates=dates[:cut]+sessions)
+    d["meta"].update(end=sessions[-1],n=len(d["dates"]),fetched=dt.date.today().isoformat(),
+                     quality={"from":ref,"through":sessions[-1],"synthetic":0})
 
 def write_tail(d, rows=320):
     """Compact recent-history file the Cloudflare Worker uses as a fallback signal source (small = cheap to parse)."""

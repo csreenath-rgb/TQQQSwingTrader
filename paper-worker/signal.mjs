@@ -75,7 +75,7 @@ export function computeTarget(series, p) {
 
 export function toTargets(tw, anchorKey) {
   return [["TQQQ", tw.tqqq], ["SQQQ", tw.sqqq], ["TLT", tw.tlt], [String(anchorKey || "jepq").toUpperCase(), tw.jepq]]
-    .filter(x => x[1] > 0.001).map(x => ({ symbol: x[0], weight: Math.round(x[1] * 1e4) / 1e4 }));
+    .filter(x => x[1] > 0).map(x => ({ symbol: x[0], weight: x[1] }));
 }
 
 // Next-open cadence, matching the backtest: the trade happens at today's open using the last completed close.
