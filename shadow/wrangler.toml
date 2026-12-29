@@ -1,0 +1,11 @@
+name = "tqqq-shadow-ledger"
+main = "worker.ts"
+compatibility_date = "2024-11-01"
+[observability]
+enabled = true
+[triggers]
+crons = ["1,6,11,16,21,26,31,36,41,46,51,56 14-23 * * 1-5"]
+[[d1_databases]]
+binding = "LEDGER"
+database_name = "tqqq-shadow-ledger"
+database_id = "ed4cbd7f-d668-4424-b6b9-4d466ac6099d"

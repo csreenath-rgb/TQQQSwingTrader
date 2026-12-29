@@ -1,0 +1,8 @@
+CREATE TABLE IF NOT EXISTS shadow_steps (
+ session TEXT NOT NULL, stage INTEGER NOT NULL CHECK(stage BETWEEN 1 AND 3),
+ body TEXT NOT NULL CHECK(json_valid(body)), recorded TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ PRIMARY KEY(session,stage)
+);
+CREATE TABLE IF NOT EXISTS shadow_health (
+ id INTEGER PRIMARY KEY CHECK(id=1), checked TEXT NOT NULL, issue TEXT
+);

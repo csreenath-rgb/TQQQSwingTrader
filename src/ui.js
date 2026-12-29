@@ -996,7 +996,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     else if (paperCfg.token) o.headers["x-access-token"] = paperCfg.token;
     o.redirect = "error";
     const r = await fetch(paperCfg.url.replace(/\/$/, "") + path, o);
-    if (r.status === 403 && o.headers["x-dashboard-session"]) ownerPanel.expired();
+    if (r.status === 403 && o.headers["x-dashboard-session"]) { ShadowTracker.accountHistory(); ownerPanel.expired(); }
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
     return j;
@@ -1008,6 +1008,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     setPaperStatus("Connecting&hellip;");
     try {
       snapshot=null;
+      ShadowTracker.accountHistory();
       if(lastRun)renderSignal(lastRun.p);
       const d = await paperFetch("/account");
       if(generation!==accountGeneration)return false;
@@ -1029,6 +1030,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
       if(generation!==accountGeneration)return false;
       snapshot={...d,time:stamp};
       renderPaperAccount(d,div,fills);
+      ShadowTracker.accountHistory(d.history);
       if(lastRun)renderSignal(lastRun.p);
       setPaperStatus("Connected to your Alpaca paper account.");
       if(!background)await paperRuns(true);
@@ -1366,6 +1368,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     $("logScale").addEventListener("change", () => renderChart(currentChartType));
     document.querySelectorAll("#chartTabs .tab").forEach(t => t.onclick = () => renderChart(t.dataset.chart));
     run();
+    ShadowTracker.mount();
     backup = StrategyBackup.start({
       read: () => versions,
       connected: () => !!(paperCfg.url && (paperCfg.token || ownerSession())),

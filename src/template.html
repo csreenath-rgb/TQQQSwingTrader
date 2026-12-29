@@ -247,6 +247,27 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
         <div class="legend-note" style="margin-top:8px">Green = best in row, red = worst. Risk metrics (drawdown, volatility, VaR) treat the less-negative / lower value as better.</div>
       </div>
 
+      <section id="shadow" class="card pad">
+        <div class="section-title">Forward paper performance · simulated trades</div>
+        <div class="btn-row">
+          <select id="shadowMode" aria-label="Ledger"><option value="forward">Forward tracking</option><option value="replay">Historical replay · Dec 22–28, 2026</option></select>
+          <select id="shadowRange" aria-label="Period"><option value="all">Since inception</option><option value="5">1 week</option><option value="21">1 month</option><option value="63">3 months</option><option value="126">6 months</option><option value="ytd">Year to date</option><option value="custom">Custom dates</option></select>
+          <span hidden id="shadowDates"><input id="shadowStart" aria-label="From" type="date"> – <input id="shadowEnd" aria-label="To" type="date"></span>
+          <button class="btn" id="shadowRefresh">Refresh prices</button>
+        </div>
+        <p class="legend-note" id="shadowStatus" role="status">Checking verified closes…</p>
+        <div class="btn-row">
+          <select id="shadowView" aria-label="Performance chart"><option value="growth">Portfolio value</option><option value="drawdown">Drawdown</option><option value="daily">Daily returns</option><option value="relative">Return gap vs 85/15</option><option value="allocation">Asset allocation</option><option value="roll30">30-session Sharpe</option><option value="roll60">60-session Sharpe</option><option value="roll90">90-session Sharpe</option></select>
+          <select id="shadowCandidate" aria-label="Allocation portfolio" hidden><option value="ref85">85/15</option><option value="balanced70">70/30</option><option value="vol70">70/30 · Volatility target</option></select>
+        </div>
+        <div id="shadowPlot" class="chart-wrap short" hidden><canvas id="shadowChart"></canvas></div>
+        <div class="legend-note" id="shadowNote"></div>
+        <div class="scroll-x"><table class="cmp" id="shadowTable"></table></div>
+        <p class="legend-note" id="shadowAccount"></p>
+        <details><summary>Virtual transaction log</summary><pre id="shadowTrades" style="white-space:pre-wrap;max-height:280px;overflow:auto"></pre></details>
+        <p class="hint">Each portfolio starts with $100,000. Signals use the bar ending 15 minutes before the close. Virtual fills use the next five-minute bar, with 0.05% trading costs. End-of-day values are pretax and include ex-date distributions. QQQ is a buy-and-hold benchmark. Ratios use a 4.3% annual hurdle. Sharpe and Sortino need 30 returns, Calmar needs 252. No orders are submitted.</p>
+      </section>
+
       <!-- ALERTS / SETUP -->
       <div class="card pad">
         <div class="section-title">Live rebalance alerts (Telegram + email, from your Cloudflare Worker after each close)</div>

@@ -12,7 +12,11 @@ const backup = require("esbuild").buildSync({
   entryPoints: [path.join(root, "backup/browser.ts")], bundle: true, globalName: "StrategyBackup",
   minify: true, write: false, target: "es2022"
 }).outputFiles[0].text;
-const html = tpl.replace("/*__ENGINE__*/", () => eng).replace("/*__DATA__*/", () => data).replace("/*__UI__*/", () => backup + "\n" + seededUI);
+const shadow = require("esbuild").buildSync({
+  entryPoints:[path.join(root,"shadow/browser.ts")],bundle:true,globalName:"ShadowTracker",
+  minify:true,write:false,target:"es2022"
+}).outputFiles[0].text;
+const html = tpl.replace("/*__ENGINE__*/", () => eng).replace("/*__DATA__*/", () => data).replace("/*__UI__*/", () => backup + "\n" + shadow + "\n" + seededUI);
 fs.mkdirSync(path.join(root, "public"), { recursive: true });
 fs.writeFileSync(path.join(root, "public/index.html"), html);
 fs.writeFileSync(path.join(root, "index.html"), html);
