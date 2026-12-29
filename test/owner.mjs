@@ -134,12 +134,14 @@ try {
   await page.uncheck("#logScale");
   await page.click('[data-chart="drawdown"]');
   await page.uncheck('[data-cmp="qqq"]');
+  await page.uncheck('[data-cmp="sqqq"]');
   await page.waitForTimeout(1200);
   if(versions.versions.length) assert.equal(config.revision,3);
   assert.equal(stored.settings.auto,true);
   assert.equal(stored.settings.theme,"dark");
   assert.equal(stored.settings.chart,"drawdown");
   assert.equal(stored.settings.compare.qqq,false);
+  assert.equal(stored.settings.compare.sqqq,false);
   assert.equal((await call("/owner/read",lastSession,{},"https://invalid.example")).status,403);
   assert.equal((await call("/owner/save",lastSession,stored)).status,409);
   const count=writes, configCount=configWrites;
@@ -162,6 +164,7 @@ try {
   assert(await page.isChecked("#backupAuto"));
   assert(!await page.isChecked("#logScale"));
   assert(!await page.isChecked('[data-cmp="qqq"]'));
+  assert(!await page.isChecked('[data-cmp="sqqq"]'));
   assert(await page.locator("body.dark").count());
   assert.equal(writes,count);
   await page.click("#btnSave");

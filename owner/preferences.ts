@@ -7,7 +7,7 @@ const id = z.string().regex(/^v\d+(_\d+)?$/);
 const selection = z.record(id, z.boolean());
 export const settings = z.object({
   params, theme: z.enum(["dark","light"]), auto: z.boolean(),
-  compare: z.object({qqq:z.boolean(),tqqq:z.boolean(),ver:selection}).strict(),
+  compare: z.object({qqq:z.boolean(),tqqq:z.boolean(),sqqq:z.boolean().optional(),ver:selection}).strict(),
   alerts: selection, editing: id.nullable(),
   active: z.union([id,z.literal("__current"),z.literal("__worker")]).nullable(),
   defaultVersion: z.union([id,z.literal("__current")]).nullable(),

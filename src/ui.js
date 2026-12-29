@@ -40,7 +40,7 @@
   let versions = [];
   let backup, ownerPanel, freshBrowser = false;
   let editingVersionId = null;
-  let compare = { qqq: true, tqqq: true, ver: {} };
+  let compare = { qqq: true, tqqq: true, sqqq: true, ver: {} };
   let chart = null, currentChartType = "equity";
   let lastRun = null;
   let storageBlocked = false;
@@ -251,7 +251,7 @@
   function updateSummary() {
     const p = params, anchor = 100 - p.enginePct, aLab = ALABEL(p.anchorKey);
     const _st = $("subTitle");
-    if (_st) _st.innerHTML = p.enginePct + "% Engine (TQQQ/SQQQ) + " + anchor + "% " + aLab + " anchor · " + (p.safetySwitch ? "VIX safety &rarr; TLT · " : "") + (p.bearShortOnly ? "bear-filtered targets · " : "") + (p.whipsaw ? "whipsaw &rarr; TLT · " : "") + (p.accountType === "taxable" ? "after-tax · " : "") + "vs QQQ &amp; TQQQ";
+    if (_st) _st.innerHTML = p.enginePct + "% Engine (TQQQ/SQQQ) + " + anchor + "% " + aLab + " anchor · " + (p.safetySwitch ? "VIX safety &rarr; TLT · " : "") + (p.bearShortOnly ? "bear-filtered targets · " : "") + (p.whipsaw ? "whipsaw &rarr; TLT · " : "") + (p.accountType === "taxable" ? "after-tax · " : "") + "vs QQQ, TQQQ &amp; SQQQ";
     const sweep = p.jepqRouteIncome ? `${aLab}'s ~${p.anchorYield}%/yr income funds simulated TQQQ purchases (backtest only)` : `${aLab}'s income stays in ${aLab}`;
     const veto = p.vetoRsiOversold ? `If RSI &lt; <b>${p.rsiOversold}</b> the hedge is <b>vetoed</b>.` : `Oversold veto <b>off</b>.`;
     const safety = p.safetySwitch ? `If <b>VIX</b> &gt; <b>${p.vixThresh}</b>, the SQQQ hedge goes to <b>TLT</b>.` : `VIX safety switch <b>off</b>.`;
@@ -370,7 +370,7 @@
   }
 
   // build one full run with pretax + after-tax (display) metrics
-  function buildRun(p) {
+  function buildRun(p, includeSqqq = false) {
     p = { ...DEFAULTS, ...p };
     const bt = E.runBacktest(D, p);
     if (bt.error) return { error: bt.error };
@@ -381,8 +381,16 @@
     const qqqDisp = taxable ? E.buyHoldAfterTax(qqqBH, bt.dates, p) : qqqBH;
     const tqqqDisp = taxable ? E.buyHoldAfterTax(tqqqBH, bt.dates, p) : tqqqBH;
     const benchRet = E.seriesReturns(qqqDisp);
+    let inverse;
+    if(includeSqqq){
+      const pre=E.buyHold(D.sqqq,D.dates,bt.dates,p.initialCapital);
+      const values=taxable?E.buyHoldAfterTax(pre,bt.dates,p):pre;
+      const m=E.metrics(values,bt.dates,benchRet,p);
+      inverse={values,m,mPre:taxable?E.metrics(pre,bt.dates,E.seriesReturns(qqqBH),p):m,
+        benchShort:E.benchmarkShortShare(pre,bt.dates),benchTax:pre.at(-1)-m.finalValue};
+    }
     return {
-      bt, taxable, eq, eqPre: bt.equity, qqqDisp, tqqqDisp,
+      bt, taxable, eq, eqPre: bt.equity, qqqDisp, tqqqDisp, inverse,
       m: E.metrics(eq, bt.dates, benchRet, p),
       mPre: E.metrics(bt.equity, bt.dates, E.seriesReturns(qqqBH), p),
       mQ: E.metrics(qqqDisp, bt.dates, benchRet, p),
@@ -410,7 +418,7 @@
         const issue=settingsProblem({...DEFAULTS,...v.params});
         if(issue)throw Error(v.name+" — "+issue);
       }
-      const cur = buildRun(p);
+      const cur = buildRun(p,compare.sqqq!==false);
       if(cur.error) throw Error(cur.error);
       const versionRuns = versions.map(v => {
         const run=buildRun({...DEFAULTS,...v.params,startDate:p.startDate,endDate:p.endDate,initialCapital:p.initialCapital,
@@ -501,6 +509,7 @@
       versionRuns.forEach(vr => { if (compare.ver[vr.v.id] !== false) ds.push(mk(vr.v.name, vr.run.bt.dates, vr.run.eq, vr.v.color, 1.5)); });
       if (compare.qqq) ds.push(mk("QQQ", master, cur.qqqDisp, "#64748b", 1.4));
       if (compare.tqqq) ds.push(mk("TQQQ", master, cur.tqqqDisp, "#94a3b8", 1.2));
+      if(cur.inverse) ds.push(mk("SQQQ", master, cur.inverse.values, "#ea580c", 1.5));
     } else if (type === "alloc") {
       const w = cur.bt.wHist;
       const series = (sel, color, label) => ({ label, data: pick(w.map(x => x[sel] * 100)), borderColor: color, backgroundColor: color + "cc", borderWidth: 0, pointRadius: 0, fill: true, tension: 0, stack: "a" });
@@ -540,6 +549,7 @@
     for(const {v,run} of lastRun.versionRuns) if(compare.ver[v.id]!==false) sets.push(bar(v.name,run.m,v.color));
     if (compare.qqq) sets.push(bar("QQQ", cur.mQ, "#64748b"));
     if (compare.tqqq) sets.push(bar("TQQQ", cur.mT, "#cbd5e1"));
+    if(cur.inverse) sets.push(bar("SQQQ",cur.inverse.m,"#ea580c"));
     chart = new Chart($("mainChart"), {
       type: "bar", data: { labels: years, datasets: sets },
       options: { responsive: true, maintainAspectRatio: false, animation: false,
@@ -574,6 +584,7 @@
     versionRuns.forEach(vr => { if (compare.ver[vr.v.id] !== false) cols.push({ name: vr.v.name, m: vr.run.m, mPre: vr.run.mPre, st: vr.run.bt.stats, tax: vr.run.bt.tax, strat: true, color: vr.v.color }); });
     if (compare.qqq) cols.push({ name: "QQQ", m: cur.mQ, mPre: cur.mQpre, benchShort:cur.qShort, benchTax: cur.qFinalPre - cur.mQ.finalValue });
     if (compare.tqqq) cols.push({ name: "TQQQ", m: cur.mT, mPre: cur.mTpre, benchShort:cur.tShort, benchTax: cur.tFinalPre - cur.mT.finalValue });
+    if(cur.inverse) cols.push({name:"SQQQ",color:"#ea580c",...cur.inverse});
     let head = `<thead><tr><th>Metric</th>${cols.map(c => `<th>${c.color ? `<span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:${c.color};margin-right:4px"></span>` : ""}${c.name}</th>`).join("")}</tr></thead>`;
     let body = "<tbody>";
     for (const [key, label, kind, dir] of METRICS) {
@@ -615,14 +626,15 @@
     const cb = (id, label, checked, color) => `<label style="display:inline-flex;align-items:center;gap:4px;margin-right:12px"><input type="checkbox" data-cmp="${id}" ${checked ? "checked" : ""}>${color ? `<span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:${color}"></span>` : ""}${label}</label>`;
     let html = "<b>Compare:</b> ";
     versionRuns.forEach(vr => { html += cb("ver:" + vr.v.id, vr.v.name, compare.ver[vr.v.id] !== false, vr.v.color); });
-    html += cb("qqq", "QQQ", compare.qqq) + cb("tqqq", "TQQQ", compare.tqqq);
+    html += cb("qqq", "QQQ", compare.qqq) + cb("tqqq", "TQQQ", compare.tqqq) + cb("sqqq", "SQQQ", compare.sqqq!==false, "#ea580c");
     $("compareSel").innerHTML = html;
     document.querySelectorAll("[data-cmp]").forEach(el => el.onchange = () => {
       const id = el.dataset.cmp;
       if (id === "qqq") compare.qqq = el.checked;
       else if (id === "tqqq") compare.tqqq = el.checked;
+      else if (id === "sqqq") compare.sqqq = el.checked;
       else if (id.startsWith("ver:")) compare.ver[id.slice(4)] = el.checked;
-      run();
+      persist(); run();
     });
   }
   function renderSignal(p) {
