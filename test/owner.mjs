@@ -80,6 +80,11 @@ try {
       return route.fulfill({headers:{"access-control-allow-origin":"*"},json:{}});
     }
     const response = await mf.dispatchFetch(url,{method:request.method(),headers,body});
+    if(path==="/owner/read"&&response.ok){
+      const snapshot=await response.json();
+      if(snapshot.settings)delete snapshot.settings.params.trendBuffer;
+      return route.fulfill({headers:{"access-control-allow-origin":origin},json:snapshot});
+    }
     if (!response.ok) console.log(path,response.status);
     return route.fulfill({status:response.status,headers:{"access-control-allow-origin":origin,"content-type":"application/json"},body:await response.text()});
   });
@@ -142,6 +147,9 @@ try {
   await page.reload();
   await page.click("#ownerLogin");
   await status("Settings restored");
+  assert.equal(await page.inputValue("#c_trendBuffer"),"0");
+  assert.match(await page.textContent("#runStamp"),/Updated/);
+  assert.doesNotMatch(await page.textContent("#nlStatus"),/Backtest error/);
   assert.equal((await call("/owner/login","",proof)).status,403);
   assert.equal(await page.inputValue("#paperUrl"),worker);
   if (versions.versions.length) {

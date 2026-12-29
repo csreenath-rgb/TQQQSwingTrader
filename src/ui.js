@@ -121,6 +121,8 @@
   ];
 
   function buildControls() {
+    // Older local snapshots may store an empty field instead of omitting it.
+    if(params.trendBuffer==null||params.trendBuffer==="")params.trendBuffer=DEFAULTS.trendBuffer;
     const host = $("controlGroups"); host.innerHTML = "";
     GROUPS.forEach(g => {
       const wrap = document.createElement("div"); wrap.className = "group";
@@ -427,6 +429,7 @@
       }
       lastRun = { p:{...p,startDate:cur.bt.dates[0],endDate:cur.bt.dates.at(-1)}, cur, versionRuns };
       renderKPIs(cur); renderChart(currentChartType); renderTable(); renderSignal(p); renderVersionChips(); renderCompareSel();
+      if($("nlStatus").textContent.startsWith("Backtest error:"))setNL("");
       const s = $("runStamp"); if (s) s.textContent = "Updated " + new Date().toLocaleTimeString() + " · " + Math.round(now() - t0) + " ms";
     } catch (e) {
       lastRun=null;
@@ -1301,7 +1304,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     $("themeToggle").onclick = () => applyTheme(!document.body.classList.contains("dark"));
     $("btnRun").onclick = run;
     document.addEventListener("input",ev=>{
-      if(ev.target.matches("input[type=number][id^=c_],[data-lk]")&&settingsProblem(readParams()))run();
+      if(ev.target.matches("input[type=number][id^=c_],[data-lk]")&&(!lastRun||settingsProblem(readParams())))run();
     });
     $("btnSave").onclick = saveVersion;
     $("btnUpdate").onclick = updateVersion;
@@ -1341,7 +1344,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
         throughLatest: $("throughLatest").checked, logScale: $("logScale").checked, chart: currentChartType
       }),
       apply(value) {
-        params = value.params; prevAnchor = params.anchorKey;
+        params = { ...DEFAULTS, ...value.params }; prevAnchor = params.anchorKey;
         compare = value.compare;
         editingVersionId = versions.some(v => v.id === value.editing) ? value.editing : null;
         $("btnUpdate").style.display = editingVersionId ? "" : "none";
