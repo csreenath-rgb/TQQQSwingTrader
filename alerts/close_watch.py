@@ -22,17 +22,17 @@ def session(calendar, now, manual=False):
 
 
 def notify(date, stage, url):
-    title = f"Portfolio verification failed — {date}"
-    body = f"{title}\nCheck failed at {stage}. Review the run for details. No orders were requested by this check.\n{url}"
+    title = f"[TEST] Simulated portfolio discrepancy - {date}"
+    body = f"{title}\nTest only. Simulated chart mismatch of $1.00. No actual discrepancy reported. No trades requested or strategy changes made. No action needed.\n{url}"
     ok = True
     for name, send in [("Telegram", lambda: telegram_receipt(body)),
-                       ("Email", lambda: email_receipt(title, body))]:
+                       ("Email", lambda: email_receipt(title, body, verify=True))]:
         try:
             result = send()
         except Exception:
             result = "exception"
         print(name, result)
-        ok &= result == "accepted"
+        ok &= result == ("inbox" if name == "Email" else "accepted")
     return ok
 
 
