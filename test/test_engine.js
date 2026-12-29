@@ -123,6 +123,24 @@ ok("100%TQQQ realistic == B&H (the late move cancels without trades)", relerr(E.
 const N0=DATA.dates.length, lm=E.lateMoves(DATA,3), cutD={...DATA,tqqq:DATA.tqqq.slice(0,-50),dates:DATA.dates.slice(0,-50)};
 ok("late moves for past dates do not change as sessions are added", same(E.lateMoves(cutD,3),lm.slice(0,-50)));
 let eArr=[],soFar=[];for(let k=0;k<15;k++){const L=E.lateMoves(DATA,k);for(let i=250;i<N0;i++){eArr.push(L[i]);soFar.push(DATA.tqqq[i]/(1+L[i])/DATA.tqqq[i-1]-1);}}
+{
+  let outside=0;
+  for(let path=0;path<15;path++)E.lateMoves(DATA,path).forEach((e,i)=>{
+    const price=DATA.tqqq_close[i]/(1+e);
+    if(price<DATA.tqqq_low[i]-1e-8||price>DATA.tqqq_high[i]+1e-8)outside++;
+  });
+  ok("all simulated TQQQ decisions inside daily ranges",outside===0);
+  const d=structuredClone(DATA), n=d.dates.length;
+  for(const a of [...Object.values(d),...Object.values(d.anchors)])if(Array.isArray(a)&&a!==d.dates)a.fill(100);
+  const p={...base,startDate:d.dates[n-3],rebalance:"daily",enginePct:100,bearShortOnly:true,anchorYield:0,
+    tradingCostBps:0,vetoRsiOversold:false,safetySwitch:false,wTrend:1,wVol:0,wRsiHot:0,wRsiCold:0,lookup:[{h:0,f:0},{h:1,f:1}]};
+  d.tqqq[n-3]=90;d.anchors.bil[n-2]=120;d.anchors.bil[n-1]=150;
+  d.anchorOpenRatio.bil[d.dates[n-2]]=1;d.anchorOpenRatio.bil[d.dates[n-1]]=1;
+  const run=E.runBacktest(d,p);
+  ok("BIL misses entry gap and earns exit gap",run.wHist[1].bil===1&&Math.abs(run.equity[1]-100000/0.9)<1e-6&&Math.abs(run.equity[2]/run.equity[1]-1.25)<1e-8);
+  const q={...p,safetySwitch:true,bearShortOnly:false}, indicators=E.signalIndicators(d,q);
+  ok("safety requires actual TLT transfer",!E.targetWeights(n-2,indicators,d,q).safety&&E.targetWeights(n-3,indicators,d,q).safety);
+}
 const mE=E.mean(eArr), mS=E.mean(soFar), corr=E.mean(eArr.map((x,i)=>(x-mE)*(soFar[i]-mS)))/E.std(eArr)/E.std(soFar);
 ok("late moves: about 19% of a day's size, no drift, unrelated to the day so far", Math.abs(E.std(eArr)/E.std(soFar)-0.19)<0.015 && Math.abs(mE)<2e-4 && Math.abs(corr)<0.03);
 const full={...near,trendBuffer:5,bearShortOnly:true,whipsaw:true,whipsawDetector:"er",erThresh:0.1}, fi=E.signalIndicators(DATA,full);

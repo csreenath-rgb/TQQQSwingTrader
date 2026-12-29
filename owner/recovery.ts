@@ -104,11 +104,21 @@ async function advance(s:Services,day:string){
     const cfg=await db.prepare("SELECT COALESCE(json_extract(body,'$.executionRevision'),revision) AS rev FROM paper_config WHERE id=1").first<{rev:number}>();
     if(cfg?.rev!==executionRevision)throw new Stop("Strategy changed during execution");
     const known=new Set(job.results.filter(a=>a.orderId).map(a=>a.orderId));
-    const history=z.array(z.object({id:z.string()})).parse(await broker("/v2/orders?status=all&limit=100&after="+encodeURIComponent(job.started)));
+    const history=z.array(z.object({id:z.string(),status:z.string().optional(),filled_qty:z.coerce.number().finite().nonnegative().optional()})).parse(await broker("/v2/orders?status=all&limit=100&after="+encodeURIComponent(job.started)));
     const open=await openOrders(broker);
     if(open.some(o=>!pending.has(o.status)))throw new Stop("Open order changing or unverified. Review broker activity.");
     if(history.length>=100||[...history,...open].some(o=>!known.has(o.id)))
       throw new Stop("Unrecognized broker activity. Check account orders.");
+    for(const a of job.results){
+      if(!a.orderId)continue;
+      const latest=history.find(o=>o.id===a.orderId);
+      if(latest?.status&&!pending.has(latest.status)&&latest.status!=="filled")
+        throw new Stop(a.symbol+" order "+latest.status+" in broker history");
+      const live=open.find(o=>o.id===a.orderId);
+      if(!latest||latest.status!==a.status||latest.filled_qty!==a.filled||
+         (pending.has(a.status)?live?.status!==a.status:!!live))
+        throw Error("Broker snapshots disagree");
+    }
     const state=await snapshot(broker);
     assertPositions(job,state.qty);
     job.equity=state.equity;

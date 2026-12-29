@@ -70,6 +70,8 @@ test("activation and missing credits gate paper overlays, extra subscriptions ar
     const page=await b.newPage();
     const days=["2026-12-21","2026-12-22","2026-12-23","2026-12-24"];
     let complete=true;
+    const distributions=[{symbol:"JEPQ",exDate:days[1],factor:.99}];
+    const credited=[{symbol:"JEPQ",date:days[3],amount:-5,type:"DIVFEE"}];
     const config={revision:1,activeStrategy:v,activeSince:"2026-12-22T23:30:00Z",alertStrategies:[v]};
     await page.route("**/*",r=>{
       const u=new URL(r.request().url());
@@ -78,7 +80,7 @@ test("activation and missing credits gate paper overlays, extra subscriptions ar
       if(u.hostname!=="mock.workers.dev"||r.request().method()!=="GET")return r.abort();
       const data={"/config":config,"/account":{equity:1000,cash:1000,positions:[],history:{timestamp:days.map(x=>Date.parse(x+"T17:00Z")/1000),equity:[980,990,995,1000],calendar:days.map(date=>({date,close:"16:00"}))}},
         "/fills":{complete:true,fills:[{symbol:"TQQQ",qty:1,time:days[0],side:"buy",price:100}]},
-        "/dividends":{since:days[0],distributions:[],credited:complete?[]:{error:"timeout"}},"/runs":{runs:[]}};
+        "/dividends":{since:days[0],distributions,credited:complete?credited:{error:"timeout"}},"/runs":{runs:[]}};
       return r.fulfill({headers:{"access-control-allow-origin":"*"},json:data[u.pathname]||{}});
     });
     await page.goto("https://example.org/");
@@ -87,6 +89,12 @@ test("activation and missing credits gate paper overlays, extra subscriptions ar
     const wait=text=>page.waitForFunction(t=>document.querySelector("#paperAccount").textContent.includes(t),text,{timeout:15000});
     await wait("closing baseline");
     assert.match(await page.textContent("#paperAccount"),/2026-12-23 through 2026-12-24 .*closing baseline/);
+    await wait("credited 0 of 1");
+    credited.push({symbol:"JEPQ",date:days[3],amount:10,type:"DIV"});
+    await page.click("#btnPaperConnect");await wait("credited 1 of 1");
+    distributions.push({symbol:"JEPQ",exDate:days[2],factor:.99});
+    await page.click("#btnPaperConnect");await wait("Overlapping dividend dates");
+    assert.match(await page.textContent("#paperAccount"),/credited 0 of 2/);
     complete=false;await page.click("#btnPaperConnect");await wait("Tax estimate unavailable");
     assert.doesNotMatch(await page.textContent("#paperAccount"),/After-tax actual/);
     page.on("dialog",dialog=>dialog.accept("Additional"));

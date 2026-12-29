@@ -81,6 +81,20 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
       f.sell=()=>{Object.assign(f.orders[0],{status:"filled",filled_qty:10});f.qty={};f.cash=1050};
       return f;
     }
+    await t.test("newer canceled history or missing open ticket blocks sibling sale",async()=>{
+      for(const canceled of [true,false]){
+        const f=await fixture();f.qty={SQQQ:10,JEPQ:10};
+        const broker=f.services.broker;
+        f.services.broker=async(...args)=>{
+          const r=await broker(...args);
+          if(f.orders.length&&args[0].includes("status=open"))return [];
+          if(canceled&&f.orders.length&&args[0].includes("status=all"))return [{id:f.orders[0].id,status:"canceled"}];
+          return r;
+        };
+        assert.equal((await f.begin()).status,canceled?"review":"confirming");
+        await f.tick();assert.equal(f.orders.length,1);
+      }
+    });
     const split=[{symbol:"TQQQ",weight:.85},{symbol:"JEPQ",weight:.15}];
     await t.test("pending cancellation freezes sibling sales while the ticket is tracked",async()=>{
       for(const outcome of ["canceled","filled"]){
@@ -271,14 +285,19 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
       await f.tick();assert.equal((await tracking(db)).latest.status,"review");
     });
     await t.test("near-close preview with trend buffer and bear-only shorting reads QQQ, and refuses a stale QQQ quote",async()=>{
-      const d=JSON.parse(readFileSync("data/strategy_data.json","utf8")), days=d.dates.slice(-621), today=days.at(-1);
+      const d=JSON.parse(readFileSync("data/strategy_data.json","utf8"));
+      // Keep the holiday weekend and its last completed trading session fixed as data grows.
+      const end=d.dates.indexOf("2026-12-24")+1;
+      assert(end>=621);
+      for(const a of Object.values(d))if(Array.isArray(a))a.length=end;
+      const days=d.dates.slice(-621), today=days.at(-1);
       const now=Date.parse(today+"T17:45:00Z"), E=globalThis.Engine;
       const strategy=structuredClone(JSON.parse(readFileSync("data/versions.json","utf8")).versions[0]);
       Object.assign(strategy.params,{executeTiming:"sameClose",trendBuffer:5,bearShortOnly:true});
       await db.prepare("UPDATE paper_config SET body=?").bind(JSON.stringify({activeStrategy:strategy})).run();
       const env={OWNER:db,CONFIG:await mf.getKVNamespace("CONFIG"),ALPACA_BASE:"https://broker.test",ALPACA_KEY:"x",ALPACA_SECRET:"x"};
       env.DATA_URL="mock";
-      let staleQqq=false,marketOpen=true,nextOpen=today+"T18:30:00Z",missing=false; const asked=new Set();
+      let sessionClose="16:00",staleQqq=false,marketOpen=true,nextOpen=today+"T18:30:00Z",missing=false; const asked=new Set();
       const chart=(name,close,adj,hi=close,lo=close)=>({chart:{result:[{timestamp:days.map(x=>Date.parse(x+"T15:00:00Z")/1000),
         meta:{regularMarketPrice:close.at(-1),regularMarketTime:now/1000-(name==="QQQ"&&staleQqq?7200:60)},
         indicators:{quote:[{close,high:missing&&name==="TQQQ"?[...hi.slice(0,-1),null]:hi,low:lo,open:close}],adjclose:[{adjclose:adj}]}}]}});
@@ -290,7 +309,7 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
           return name==="TQQQ"?chart(name,tail("tqqq_close"),tail("tqqq"),tail("tqqq_high"),tail("tqqq_low")):chart(name,tail(name==="QQQ"?"qqq":"vix"),tail(name==="QQQ"?"qqq":"vix"));
         }
         if(url.includes("/v2/clock"))return {is_open:marketOpen,timestamp:new Date(now).toISOString(),next_open:nextOpen,next_close:today+"T18:00:00Z"};
-        if(url.includes("/v2/calendar"))return days.map(date=>({date,open:"09:30",close:"16:00"}));
+        if(url.includes("/v2/calendar"))return days.map(date=>({date,open:"09:30",close:sessionClose}));
         if(url.includes("/v2/account"))return {equity:"1000",cash:"1000",trading_blocked:false,account_blocked:false};
         return [];
       };
@@ -303,6 +322,14 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
       for(const [sym,key] of [["TQQQ","tqqq"],["SQQQ","sqqq"],["BIL","bil"],["JEPQ","jepq"]])
         assert(Math.abs((r.targets.find(x=>x.symbol===sym)?.weight??0)-want[key])<1e-6,sym);
       await db.prepare("UPDATE paper_config SET body=?").bind(JSON.stringify({activeStrategy:strategy,alertStrategies:[{name:strategy.name,params:strategy.params}]})).run();
+      asked.clear();
+      for(const force of [false,true])
+        assert.equal((await worker.exports.signalAlerts(env,{now,force})).status,"before-close");
+      sessionClose="13:00";
+      const after=Date.parse(today+"T18:30:00Z");
+      assert(["alerted","no-change"].includes((await worker.exports.signalAlerts(env,{now:after})).status));
+      assert.equal((await worker.exports.signalAlerts(env,{now:after})).status,"already-ran");
+      sessionClose="16:00";
       asked.clear();
       const alert=await worker.exports.signalAlerts(env,{dry:true,now:Date.parse(today+"T22:00:00Z")});
       assert(asked.has("QQQ")&&alert.messages.length===1&&!alert.failures,JSON.stringify(alert));

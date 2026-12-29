@@ -160,7 +160,7 @@
       if (p.anchorKey === "bil") wJ += wS; else wB = wS;
       wS = 0;
     }
-    else { safety = p.safetySwitch && vix != null && vix > p.vixThresh; if (safety) { wTLT = wS; wS = 0; } }
+    else { safety = wS > 0 && p.safetySwitch && vix != null && vix > p.vixThresh; if (safety) { wTLT = wS; wS = 0; } }
     return { tqqq: wT, sqqq: wS, jepq: wJ, tlt: wTLT, bil: wB, anchorW: anchor, h, rsi, vol, vix, adx, er, price, sma, vetoed, safety, whip, cashHedge, below, sFrac };
   }
 
@@ -177,12 +177,20 @@
     do { u = 2 * uniform() - 1; const v = 2 * uniform() - 1; w = u * u + v * v; } while (w >= 1 || w === 0);
     return u * Math.sqrt(3 * (Math.pow(w, -0.4) - 1) / w);
   }
-  // TQQQ's move from the decision to the close, per session. The k*k*day term keeps it uncorrelated with the move up
-  // to the decision, as in the real bars; without it every trade would be charged a fictitious reversal.
+  // TQQQ's move from the decision to the close, per session. Historical bounds constrain simulated fills only.
+  // Live targets do not use a session's final high or low to estimate the decision price.
   function lateMoves(data, path) {
     const px = data.tqqq, ret = px.map((x, i) => i ? x / px[i - 1] - 1 : 0);
-    return ret.map((day, i) => i < 21 ? 0 :
-      clip(LATE * LATE * day + LATE * Math.sqrt(1 - LATE * LATE) * std(ret.slice(i - 20, i)) * lateDraw(data.dates[i], path), -0.12, 0.12));
+    return ret.map((day,i)=>{
+      if(i<21)return 0;
+      const sigma=std(ret.slice(i-20,i)), draw=lateDraw(data.dates[i],path);
+      const c=data.tqqq_close?.[i], low=data.tqqq_low?.[i], high=data.tqqq_high?.[i];
+      if(!(low>0 && low<=c && c<=high))
+        return clip(LATE*LATE*day+LATE*Math.sqrt(1-LATE*LATE)*sigma*draw,-0.12,0.12);
+      // Fixed historical calibration for range truncation (scale, drift and day loading).
+      const move=0.01*day+sigma*(0.24*draw-0.01);
+      return clip(move,Math.max(-0.12,c/high-1),Math.min(0.12,c/low-1));
+    });
   }
   // Target as the Worker sees it: today's close replaced by the price before a late move of `e`. Use prior completed
   // ADX and VIX because historical intraday readings are unavailable.
@@ -350,12 +358,17 @@
     const bilRet = data.bil_px || (data.anchors && data.anchors.bil);
     const total = () => hold.tqqq + hold.sqqq + hold.jepq + hold.tlt + hold.bil;
     const openRatio=data.anchorOpenRatio?.[p.anchorKey||"jepq"];
-    let anchorOpen=null, anchorFallbackDays=0;
+    let anchorOpen=null, anchorFallbackDays=0, bilOpen=null, bilFallbackDays=0;
     function overnight(i) {
       const ratio=openRatio?.[data.dates[i]];
       anchorOpen=Number.isFinite(ratio)&&ratio>0 ? anchorRet[i]*ratio : null;
       if(anchorOpen==null)anchorFallbackDays++;
       else hold.jepq*=anchorOpen/anchorRet[i-1];
+      const bilRatio=data.anchorOpenRatio?.bil?.[data.dates[i]];
+      bilOpen=bilRet && Number.isFinite(bilRatio)&&bilRatio>0 ? bilRet[i]*bilRatio : null;
+      // Missing open: assign the day's move to overnight holders only.
+      if(hold.bil>0)hold.bil*=(bilOpen??bilRet[i])/bilRet[i-1];
+      if(bilOpen==null&&p.bearShortOnly&&p.anchorKey!=="bil")bilFallbackDays++;
       hold.tqqq *= OPX.tqqq[i] / PX.tqqq[i - 1];
       hold.sqqq *= OPX.sqqq[i] / PX.sqqq[i - 1];
       hold.tlt  *= OPX.tlt[i]  / PX.tlt[i - 1];
@@ -365,7 +378,7 @@
       hold.tqqq *= PX.tqqq[i] / (fromOpen ? OPX.tqqq[i] : PX.tqqq[i - 1]);
       hold.sqqq *= PX.sqqq[i] / (fromOpen ? OPX.sqqq[i] : PX.sqqq[i - 1]);
       hold.tlt  *= PX.tlt[i]  / (fromOpen ? OPX.tlt[i]  : PX.tlt[i - 1]);
-      if (hold.bil > 0) hold.bil *= bilRet[i] / bilRet[i - 1];
+      if (hold.bil > 0) hold.bil *= bilRet[i] / (fromOpen ? (bilOpen??bilRet[i]) : bilRet[i-1]);
 
       const totR = anchorRet[i] / (fromOpen && anchorOpen!=null ? anchorOpen : anchorRet[i-1]) - 1;
       if (p.jepqRouteIncome) {
@@ -427,7 +440,7 @@
 
     const days = dates.length;
     return {
-      dates, equity, equityAT, wHist, hHist, rebalEvents, ind, i0, i1, anchorFallbackDays, anchorKey: p.anchorKey || "jepq",
+      dates, equity, equityAT, wHist, hHist, rebalEvents, ind, i0, i1, anchorFallbackDays, bilFallbackDays, anchorKey: p.anchorKey || "jepq",
       tax: { on: taxOn, total: totTax+accrued, paid:totTax, accrued, stGains: totST, ltGains: totLT, income: totInc,
              afterTaxFinal: equityAT[equityAT.length - 1], pctShortTerm: (totST + totLT) > 0 ? totST / (totST + totLT) : 0 },
       stats: { sweepCount, sweepCost, evaluations, rebalCount, turnoverSum, costSum, avgSqqq: sqqqExpSum / days, avgTlt: tltExpSum / days, avgBil: bilExpSum / days,

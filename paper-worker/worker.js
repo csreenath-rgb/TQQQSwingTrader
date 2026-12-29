@@ -322,8 +322,14 @@ export async function signalAlerts(env, opts = {}) {
   const out = [];   // new log entries
   try {
     if (!opts.dry && !opts.force && st.lastSession === today) return { ...result, status: "already-ran" };
-    const { days } = await tradingDays(env, now);
+    const { days,calendar } = await tradingDays(env, now);
     if (!days.includes(today)) return { ...result, status: "not-a-trading-day" };
+    if(!opts.dry){
+      const close=calendar.find(day=>day.date===today)?.close;
+      if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(close))throw Error("Missing session close");
+      const local=now.toLocaleTimeString("en-GB",{timeZone:"America/New_York",hourCycle:"h23",hour:"2-digit",minute:"2-digit"});
+      if(local<close)return {...result,status:"before-close"};
+    }
     const failures=[];
     const { list, activeName, activeId } = await alertStrategies(env,failures);
     if (!list.length&&!failures.length) return { ...result, status: "no-strategies" };

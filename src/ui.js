@@ -417,7 +417,8 @@
         return {v,run};
       });
       $("windowNote").textContent="Chart "+cur.bt.dates[0]+" – "+cur.bt.dates.at(-1)+" · Latest target "+D.dates.at(-1)+" · "+TIMING_LABELS[p.executeTiming]+
-        (cur.bt.lateRange? " · Simulated fills use a fixed path and prior-session ADX and VIX. The "+cur.bt.lateRange.paths+" runs ended between "+moneyShort(cur.bt.lateRange.low)+" and "+moneyShort(cur.bt.lateRange.high)+(cur.taxable?" before tax":""):"")+
+        (cur.bt.lateRange? " · Simulated TQQQ fills use historical daily ranges where available, a fixed path and prior-session ADX and VIX. The "+cur.bt.lateRange.paths+" runs ended between "+moneyShort(cur.bt.lateRange.low)+" and "+moneyShort(cur.bt.lateRange.high)+(cur.taxable?" before tax":""):"")+
+        (cur.bt.bilFallbackDays?" · Missing BIL opens on "+cur.bt.bilFallbackDays+" sessions. Returns assigned to overnight holders.":"")+
         (cur.bt.anchorFallbackDays?" · Anchor uses close-to-close returns for "+cur.bt.anchorFallbackDays+" sessions without opening prices":"")+
         (cur.taxable?" · Tax accrues daily on realized gains and income and is settled at year-end. Benchmarks assume liquidation.":"");
       disableOutputs(false);
@@ -1093,12 +1094,19 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
         const plus = (dd, n) => new Date(Date.parse(dd + "T12:00:00Z") + n * 864e5).toISOString().slice(0, 10);
         const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" });
         const dist = div.distributions.filter(x => x.factor);
-        const isCredited = x => div.credited.some(c => c.symbol === x.symbol && c.date >= x.exDate && c.date <= plus(x.exDate, 21));
-        const miss = dist.filter(x => !isCredited(x)), pending = miss.filter(x => plus(x.exDate, 21) >= today);
+        const paid=new Set(), ambiguous=new Set();
+        for(const c of div.credited){
+          if(c.amount<=0||!["DIV","DIVCGL","DIVCGS","DIVROC","DIVTXEX"].includes(c.type))continue;
+          const matches=dist.filter(x=>c.symbol===x.symbol&&c.date>=x.exDate&&c.date<=plus(x.exDate,21));
+          if(matches.length===1)paid.add(matches[0]);
+          else for(const x of matches)ambiguous.add(x);
+        }
+        const miss=dist.filter(x=>!paid.has(x)), pending=miss.filter(x=>plus(x.exDate,21)>=today);
+        const uncertain=miss.some(x=>ambiguous.has(x));
         const sum = arr => { const m = {}; arr.forEach(x => m[x.symbol] = (m[x.symbol] || 0) + 1); return Object.keys(m).map(s => s + " ×" + m[s]).join(", "); };
         if (miss.length && workerActive) PXD = priceOnly(miss, paperActiveParams().params.anchorKey);
-        divLine = (pending.length ? 'Provisional comparison while dividends are pending. ' : '') + "Dividends since " + div.since + ": Alpaca credited " + (dist.length - miss.length) + " of " + dist.length + " distributions (" + money(div.credited.reduce((s, x) => s + (x.amount || 0), 0)) + ")" +
-          (miss.length ? "; <b>not credited</b>: " + sum(miss) + " — the simulated and buy-and-hold lines use price-only returns for those" + (pending.length ? ". Of these, " + sum(pending) + " went ex-dividend in the last 3 weeks and may still be paid." : ".") : "; lines use total return.");
+        divLine = (uncertain?"Provisional comparison. Overlapping dividend dates prevent matching payments. ":"") + (pending.length ? 'Provisional comparison while dividends are pending. ' : '') + "Dividends since " + div.since + ": Alpaca credited " + (dist.length - miss.length) + " of " + dist.length + " distributions (" + money(div.credited.reduce((s, x) => s + (x.amount || 0), 0)) + ")" +
+          (miss.length ? "; <b>unconfirmed</b>: " + sum(miss) + " — the simulated and buy-and-hold lines use price-only returns for those" + (pending.length ? ". Of these, " + sum(pending) + " went ex-dividend in the last 3 weeks and may still be paid." : ".") : "; lines use total return.");
       } else divLine = "Dividend verification unavailable. Comparisons suspended.";
       if (comparable && start && workerActive && idx[start] != null) {
         const head = [start+" through "+end+" · actual " + pct(lastA / eq[i0] - 1)];

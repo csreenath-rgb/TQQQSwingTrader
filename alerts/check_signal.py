@@ -141,7 +141,7 @@ def target(price,sma,rsi,vol,vix,adx,er,p,below=None,bear=None):
         else: wB=wS
         wS=0.0
     else:
-        safety=p.get("safetySwitch") and vix is not None and vix>p["vixThresh"]
+        safety=wS>0 and p.get("safetySwitch") and vix is not None and vix>p["vixThresh"]
         if safety: wTLT,wS=wS,0.0
     return dict(h=h,tqqq=wT,sqqq=wS,jepq=wJ,tlt=wTLT,bil=wB,rsi=rsi,vol=vol,vix=vix,adx=adx,er=er,
                 price=price,sma=sma,vetoed=vetoed,safety=safety,whip=whip,cash=cash,below=below,state=state_label(h))
