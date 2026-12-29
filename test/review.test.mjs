@@ -113,6 +113,15 @@ test("Worker migrates legacy settings and rejects stale writes and manual reques
   }finally{await mf.dispose()}
 });
 
+test("dynamic comparison keeps 30% anchor and directs risk reductions to BIL",()=>{
+  const base={tqqq:.49,sqqq:.21,tlt:0,jepq:.3,bil:0};
+  for(const [vol,cap] of [[39,.7],[40,.7],[59.99,.7],[60,.55],[80,.55],[80.01,.35]]){
+    const x=E.volatilityAllocation({...base,vol},70);
+    assert(Math.abs(x.tqqq+x.sqqq-cap)<1e-10);
+    assert.equal(x.jepq,.3);assert(Math.abs(x.bil-(.7-cap))<1e-10);
+    assert(Math.abs(x.tqqq/(x.sqqq+x.tqqq)-.7)<1e-10);
+  }
+});
 test("Real chart preserves daily labels, rolling window, annual overlays and invalidation",async()=>{
   const browser=await chromium.launch({channel:"chrome",headless:true});
   try{
@@ -150,6 +159,20 @@ test("Real chart preserves daily labels, rolling window, annual overlays and inv
     await page.click('[data-chart="annual"]');
     assert.equal((await chart())[1].length,lengths.length);
     assert.equal((await inverse()).length,(await chart())[0].length);
+    const candidates=load("data/comparison_versions.json");
+    const before=await page.evaluate(()=>localStorage.getItem("lrs_state_v4"));
+    await page.click("#candidateVersions button");
+    assert.equal((await chart())[1].length,lengths.length+3);
+    assert.equal(await page.evaluate(()=>localStorage.getItem("lrs_state_v4")),before);
+    await page.click('[data-chart="equity"]');
+    const lines=await page.evaluate(()=>Chart.getChart("mainChart").data.datasets.map(x=>[x.label,x.data]));
+    for(const v of candidates){
+      const p={...v.params,startDate:dates.at(-70),endDate:dates.at(-1)};
+      const r=E.runBacktest(load("data/strategy_data.json"),p,v.dynamic);
+      assert.deepEqual(lines.find(([name])=>name===v.name)[1],r.equityAT);
+      assert.equal(await page.locator('[data-alert="'+v.id+'"],#paperActiveSel option[value="'+v.id+'"]').count(),0);
+    }
+    await page.click("#candidateVersions button");
     await page.uncheck("#throughLatest");
     await setDate("endDate",dates[1]);
     assert(await page.isDisabled("#btnExportMd"));

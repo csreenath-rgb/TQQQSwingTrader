@@ -38,6 +38,27 @@
   let params = structuredClone(DEFAULTS);
   let prevAnchor = params.anchorKey;
   let versions = [];
+  const candidates = /*__COMPARISONS__*/[];
+  function comparisonControls(){
+    const host=$("candidateVersions");
+    const inputs=candidates.map(v=>{
+      const label=document.createElement("label"),box=document.createElement("input");
+      box.type="checkbox";box.dataset.candidate=v.id;box.style.accentColor=v.color;
+      try{box.checked=localStorage.getItem("paper_compare_"+v.id)==="1"}catch{}
+      label.className="chip";label.style.borderColor=v.color;
+      label.append(box,document.createTextNode(" "+v.name));host.append(label);
+      return box;
+    });
+    const all=document.createElement("button");
+    all.className="btn";host.append(all);
+    const sync=()=>{all.textContent=inputs.every(x=>x.checked)?"Hide three":"Compare all three"};
+    function changed(){
+      for(const box of inputs)try{localStorage.setItem("paper_compare_"+box.dataset.candidate,box.checked?"1":"0")}catch{}
+      sync();run();
+    }
+    all.onclick=()=>{const show=!inputs.every(x=>x.checked);inputs.forEach(x=>x.checked=show);changed()};
+    inputs.forEach(x=>x.onchange=changed);sync();
+  }
   let backup, ownerPanel, freshBrowser = false;
   let editingVersionId = null;
   let compare = { qqq: true, tqqq: true, sqqq: true, ver: {} };
@@ -370,9 +391,9 @@
   }
 
   // build one full run with pretax + after-tax (display) metrics
-  function buildRun(p, includeSqqq = false) {
+  function buildRun(p, includeSqqq = false, dynamic = false) {
     p = { ...DEFAULTS, ...p };
-    const bt = E.runBacktest(D, p);
+    const bt = E.runBacktest(D, p, dynamic);
     if (bt.error) return { error: bt.error };
     const taxable = p.accountType === "taxable";
     const eq = taxable ? bt.equityAT : bt.equity;
@@ -410,7 +431,8 @@
       const invalid=settingsProblem(p);
       if(invalid)throw Error(invalid);
       updateSummary();
-      const selected=versions.filter(v=>compare.ver[v.id]!==false);
+      const overlays=candidates.filter(v=>document.querySelector('[data-candidate="'+v.id+'"]')?.checked);
+      const selected=versions.filter(v=>compare.ver[v.id]!==false).concat(overlays);
       const common=Math.max(...[p,...selected.map(v=>({...DEFAULTS,...v.params}))].map(E.warmup));
       if (!D.dates[common]) throw Error("Insufficient shared history");
       if(p.startDate<D.dates[common]) p.startDate=D.dates[common];
@@ -420,9 +442,9 @@
       }
       const cur = buildRun(p,compare.sqqq!==false);
       if(cur.error) throw Error(cur.error);
-      const versionRuns = versions.map(v => {
+      const versionRuns = versions.concat(overlays).map(v => {
         const run=buildRun({...DEFAULTS,...v.params,startDate:p.startDate,endDate:p.endDate,initialCapital:p.initialCapital,
-          riskFreePct:p.riskFreePct,accountType:p.accountType,stRate:p.stRate,ltRate:p.ltRate,incomeRate:p.incomeRate});
+          riskFreePct:p.riskFreePct,accountType:p.accountType,stRate:p.stRate,ltRate:p.ltRate,incomeRate:p.incomeRate},false,overlays.includes(v)&&v.dynamic);
         if(compare.ver[v.id]!==false && (run.error||run.bt.dates[0]!==cur.bt.dates[0])) throw Error(v.name+" requires more shared history");
         return {v,run};
       });
@@ -625,7 +647,7 @@
     const { versionRuns } = lastRun;
     const cb = (id, label, checked, color) => `<label style="display:inline-flex;align-items:center;gap:4px;margin-right:12px"><input type="checkbox" data-cmp="${id}" ${checked ? "checked" : ""}>${color ? `<span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:${color}"></span>` : ""}${label}</label>`;
     let html = "<b>Compare:</b> ";
-    versionRuns.forEach(vr => { html += cb("ver:" + vr.v.id, vr.v.name, compare.ver[vr.v.id] !== false, vr.v.color); });
+    versionRuns.filter(vr=>!candidates.includes(vr.v)).forEach(vr => { html += cb("ver:" + vr.v.id, vr.v.name, compare.ver[vr.v.id] !== false, vr.v.color); });
     html += cb("qqq", "QQQ", compare.qqq) + cb("tqqq", "TQQQ", compare.tqqq) + cb("sqqq", "SQQQ", compare.sqqq!==false, "#ea580c");
     $("compareSel").innerHTML = html;
     document.querySelectorAll("[data-cmp]").forEach(el => el.onchange = () => {
@@ -1314,6 +1336,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     $("foot").innerHTML = `Anchors before their launch are calibrated proxies. Leveraged-ETF prices include fund expense ratios. Taxes are modeled (first-in first-out lots, yearly payment, no wash-sale rule) — an approximation, not tax advice. ADX = Average Directional Index (whipsaw); the ADX <i>anchor</i> is the Adams Diversified Equity Fund. Educational tool, not investment advice.`;
     restore(); let _theme = false; try { _theme = localStorage.getItem("lrs_theme") === "dark"; } catch (e) {} applyTheme(_theme); buildControls(); updateSummary(); renderAlerts(); loadPaperCfg(); renderPaperPanel();
     $("themeToggle").onclick = () => applyTheme(!document.body.classList.contains("dark"));
+    comparisonControls();
     $("btnRun").onclick = run;
     document.addEventListener("input",ev=>{
       if(ev.target.matches("input[type=number][id^=c_],[data-lk]")&&(!lastRun||settingsProblem(readParams())))run();

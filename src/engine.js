@@ -237,12 +237,22 @@
   const warmup=p=>Math.max(p.smaWindow, p.rsiWindow, p.volWindow, 2 * (p.adxWindow || 14), p.erWindow || 10, p.bearShortOnly ? BEAR_WINDOW : 0) + 1;
   // closeFill "realistic" (same-day strategies only) replays the window over LATE_PATHS simulated late moves and
   // plots the same date-seeded path regardless of the end date; `lateRange` holds the lowest and highest. Otherwise exact closes.
-  function runBacktest(data, p) {
+  // Research only. Live targets never read the comparison flag.
+  function volatilityAllocation(t, enginePct) {
+    const cap=t.vol<40?85:t.vol<60?70:t.vol<=80?55:35;
+    if(enginePct<=cap)return t;
+    const scale=cap/enginePct;
+    return {...t,tqqq:t.tqqq*scale,sqqq:t.sqqq*scale,tlt:t.tlt*scale,
+      bil:t.bil+(enginePct-cap)/100};
+  }
+  function runBacktest(data, p, dynamic=false, pathOnly=null) {
+    if(dynamic && (p.anchorKey!=="jepq"||!data.anchors?.bil))return {error:"Volatility comparison needs JEPQ and BIL."};
     if (p.bearShortOnly && !(data.qqq && data.anchors && data.anchors.bil)) return { error: "Bear-market-only shorting needs QQQ and BIL prices." };
     const ind = signalIndicators(data, p);
-    if (p.executeTiming !== "sameClose" || p.closeFill !== "realistic") return simulate(data, p, ind, null);
+    if (p.executeTiming !== "sameClose" || p.closeFill !== "realistic") return simulate(data, p, ind, null, dynamic);
+    if(pathOnly!==null)return simulate(data,p,ind,lateFor(data,pathOnly),dynamic);
     const runs = [];
-    for (let k = 0; k < LATE_PATHS; k++) { const r = simulate(data, p, ind, lateFor(data, k)); if (r.error) return r; runs.push(r); }
+    for (let k = 0; k < LATE_PATHS; k++) { const r = simulate(data, p, ind, lateFor(data, k), dynamic); if (r.error) return r; runs.push(r); }
     const ends=runs.map(r=>r.equity.at(-1));
     return { ...runs[0], lateRange: { paths: LATE_PATHS, path: 0, low: Math.min(...ends), high: Math.max(...ends) } };
   }
@@ -252,7 +262,7 @@
     const c = lateCache.get(data.tqqq);
     return c[k] && c[k].length === data.tqqq.length ? c[k] : (c[k] = lateMoves(data, k));
   }
-  function simulate(data, p, ind, late) {
+  function simulate(data, p, ind, late, dynamic=false) {
     const N = data.dates.length;
     const anchorSeries = anchorSeriesFor(data, p.anchorKey || "jepq");
     const anchorYield = (p.anchorYield != null ? p.anchorYield : p.jepqYield) || 0;
@@ -289,6 +299,7 @@
 
     let V = p.initialCapital;
     let tw = late ? provisionalTarget(i0,late[i0],ind,data,p) : targetWeights(Math.max(0, i0 - lag), ind, data, p);
+    if(dynamic)tw=volatilityAllocation(tw,p.enginePct);
     let hold = { tqqq: V * tw.tqqq, sqqq: V * tw.sqqq, jepq: V * tw.jepq, tlt: V * tw.tlt, bil: V * tw.bil };
     for (const a of ASSETS) if(hold[a]>0){
       units[a]=hold[a];lots[a].push({date:tradeDay,qty:hold[a],price:1});
@@ -350,6 +361,7 @@
       evaluations++;
       const t = late ? provisionalTarget(i, late[i], ind, data, p) : targetWeights(Math.max(0, sigIdx), ind, data, p);
       const cw = { tqqq: hold.tqqq / V, sqqq: hold.sqqq / V, jepq: hold.jepq / V, tlt: hold.tlt / V, bil: hold.bil / V };
+      if(dynamic)Object.assign(t,volatilityAllocation(t,p.enginePct));
       const drift = sleeveDrift(cw,t);
       if (signalMode && !exceedsBand(drift,band)) return;
       rebalanceTo(t, i);
@@ -371,7 +383,7 @@
     if(!sameClose&&hasOpen&&!Object.values(OPX).every(series=>validSeries(series,i0+1)))
       return {error:"Incomplete opening prices for next-open simulation."};
     if((p.anchorKey&&p.anchorKey!=="jepq"&&!data.anchors?.[p.anchorKey]&&!data.anchor_px)||
-       ![...Object.values(PX),anchorRet,...(p.bearShortOnly?[bilRet]:[])].every(series=>validSeries(series,i0)))
+       ![...Object.values(PX),anchorRet,...(p.bearShortOnly||dynamic?[bilRet]:[])].every(series=>validSeries(series,i0)))
       return {error:"Incomplete fund prices in the selected window."};
     const total = () => hold.tqqq + hold.sqqq + hold.jepq + hold.tlt + hold.bil;
     const openRatio=data.anchorOpenRatio?.[p.anchorKey||"jepq"];
@@ -601,7 +613,7 @@
   }
   function seriesReturns(equity) { const r = []; for (let i = 1; i < equity.length; i++) r.push(equity[i] / equity[i - 1] - 1); return r; }
 
-  const API = { warmup, weightDrift, sleeveDrift, exceedsBand, targetChange, mean, std, clip, percentile, dow, computeIndicators, computeADX, computeER,
+  const API = { volatilityAllocation, warmup, weightDrift, sleeveDrift, exceedsBand, targetChange, mean, std, clip, percentile, dow, computeIndicators, computeADX, computeER,
     signalIndicators, trendState, lateMoves, provisionalTarget,
     lookupSqqqFrac, whipsawActive, targetWeights, anchorSeriesFor, runBacktest, buyHold, buyHoldAfterTax, benchmarkShortShare, fifoTax, metrics, drawdownSeries, seriesReturns };
   if (typeof module !== "undefined" && module.exports) module.exports = API;

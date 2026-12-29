@@ -6,7 +6,8 @@ const { versions } = JSON.parse(rd("data/versions.json"));
 if (!Array.isArray(versions) || versions.some(v => !v || !v.id || !v.name || !v.params || typeof v.params !== "object")) {
   throw new Error("Expected a dashboard versions export in data/versions.json");
 }
-const seededUI = ui.replace("/*__VERSIONS__*/[]", () => JSON.stringify(versions).replace(/</g, "\\u003c"));
+const comparisons = JSON.parse(rd("data/comparison_versions.json"));
+const seededUI = ui.replace("/*__COMPARISONS__*/[]", () => JSON.stringify(comparisons).replace(/</g, "\\u003c")).replace("/*__VERSIONS__*/[]", () => JSON.stringify(versions).replace(/</g, "\\u003c"));
 const backup = require("esbuild").buildSync({
   entryPoints: [path.join(root, "backup/browser.ts")], bundle: true, globalName: "StrategyBackup",
   minify: true, write: false, target: "es2022"

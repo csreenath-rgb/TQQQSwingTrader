@@ -92,6 +92,10 @@ try {
     try { await page.waitForFunction(p=>new RegExp(p).test(document.getElementById("ownerStatus").textContent),pattern,{timeout:10000}); }
     catch(e) { console.log(await page.locator("#ownerStatus").textContent(),errors); throw e; }
   };
+  // The mock Worker subscribes only to the first version, even in multi-version backups.
+  if(!process.env.LIVE_CFG)await page.addInitScript(ids=>{
+    if(!localStorage.getItem("lrs_alert_sel"))localStorage.setItem("lrs_alert_sel",JSON.stringify(Object.fromEntries(ids.map(id=>[id,false]))));
+  },versions.versions.slice(1).map(v=>v.id));
   await page.goto(site);
   await page.fill("#paperToken","test-only");
   await page.click("#ownerEnroll");

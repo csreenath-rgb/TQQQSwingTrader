@@ -207,6 +207,9 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
 
       <!-- CHARTS -->
       <div class="card pad">
+        <div class="section-title">Saved comparisons · backtest only</div>
+        <div class="versions" id="candidateVersions"></div>
+        <p class="hint">Use the chart dates and tax settings. Volatility targeting moves part of the 70% allocation to BIL at 60% and above 80% volatility. These versions cannot place orders or change alerts.</p>
         <div class="tabs" id="chartTabs">
           <div class="tab active" data-chart="equity">Growth of $100k</div>
           <div class="tab" data-chart="drawdown">Drawdown</div>
@@ -503,12 +506,22 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
   const warmup=p=>Math.max(p.smaWindow, p.rsiWindow, p.volWindow, 2 * (p.adxWindow || 14), p.erWindow || 10, p.bearShortOnly ? BEAR_WINDOW : 0) + 1;
   // closeFill "realistic" (same-day strategies only) replays the window over LATE_PATHS simulated late moves and
   // plots the same date-seeded path regardless of the end date; `lateRange` holds the lowest and highest. Otherwise exact closes.
-  function runBacktest(data, p) {
+  // Research only. Live targets never read the comparison flag.
+  function volatilityAllocation(t, enginePct) {
+    const cap=t.vol<40?85:t.vol<60?70:t.vol<=80?55:35;
+    if(enginePct<=cap)return t;
+    const scale=cap/enginePct;
+    return {...t,tqqq:t.tqqq*scale,sqqq:t.sqqq*scale,tlt:t.tlt*scale,
+      bil:t.bil+(enginePct-cap)/100};
+  }
+  function runBacktest(data, p, dynamic=false, pathOnly=null) {
+    if(dynamic && (p.anchorKey!=="jepq"||!data.anchors?.bil))return {error:"Volatility comparison needs JEPQ and BIL."};
     if (p.bearShortOnly && !(data.qqq && data.anchors && data.anchors.bil)) return { error: "Bear-market-only shorting needs QQQ and BIL prices." };
     const ind = signalIndicators(data, p);
-    if (p.executeTiming !== "sameClose" || p.closeFill !== "realistic") return simulate(data, p, ind, null);
+    if (p.executeTiming !== "sameClose" || p.closeFill !== "realistic") return simulate(data, p, ind, null, dynamic);
+    if(pathOnly!==null)return simulate(data,p,ind,lateFor(data,pathOnly),dynamic);
     const runs = [];
-    for (let k = 0; k < LATE_PATHS; k++) { const r = simulate(data, p, ind, lateFor(data, k)); if (r.error) return r; runs.push(r); }
+    for (let k = 0; k < LATE_PATHS; k++) { const r = simulate(data, p, ind, lateFor(data, k), dynamic); if (r.error) return r; runs.push(r); }
     const ends=runs.map(r=>r.equity.at(-1));
     return { ...runs[0], lateRange: { paths: LATE_PATHS, path: 0, low: Math.min(...ends), high: Math.max(...ends) } };
   }
@@ -518,7 +531,7 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
     const c = lateCache.get(data.tqqq);
     return c[k] && c[k].length === data.tqqq.length ? c[k] : (c[k] = lateMoves(data, k));
   }
-  function simulate(data, p, ind, late) {
+  function simulate(data, p, ind, late, dynamic=false) {
     const N = data.dates.length;
     const anchorSeries = anchorSeriesFor(data, p.anchorKey || "jepq");
     const anchorYield = (p.anchorYield != null ? p.anchorYield : p.jepqYield) || 0;
@@ -555,6 +568,7 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
 
     let V = p.initialCapital;
     let tw = late ? provisionalTarget(i0,late[i0],ind,data,p) : targetWeights(Math.max(0, i0 - lag), ind, data, p);
+    if(dynamic)tw=volatilityAllocation(tw,p.enginePct);
     let hold = { tqqq: V * tw.tqqq, sqqq: V * tw.sqqq, jepq: V * tw.jepq, tlt: V * tw.tlt, bil: V * tw.bil };
     for (const a of ASSETS) if(hold[a]>0){
       units[a]=hold[a];lots[a].push({date:tradeDay,qty:hold[a],price:1});
@@ -616,6 +630,7 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
       evaluations++;
       const t = late ? provisionalTarget(i, late[i], ind, data, p) : targetWeights(Math.max(0, sigIdx), ind, data, p);
       const cw = { tqqq: hold.tqqq / V, sqqq: hold.sqqq / V, jepq: hold.jepq / V, tlt: hold.tlt / V, bil: hold.bil / V };
+      if(dynamic)Object.assign(t,volatilityAllocation(t,p.enginePct));
       const drift = sleeveDrift(cw,t);
       if (signalMode && !exceedsBand(drift,band)) return;
       rebalanceTo(t, i);
@@ -637,7 +652,7 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
     if(!sameClose&&hasOpen&&!Object.values(OPX).every(series=>validSeries(series,i0+1)))
       return {error:"Incomplete opening prices for next-open simulation."};
     if((p.anchorKey&&p.anchorKey!=="jepq"&&!data.anchors?.[p.anchorKey]&&!data.anchor_px)||
-       ![...Object.values(PX),anchorRet,...(p.bearShortOnly?[bilRet]:[])].every(series=>validSeries(series,i0)))
+       ![...Object.values(PX),anchorRet,...(p.bearShortOnly||dynamic?[bilRet]:[])].every(series=>validSeries(series,i0)))
       return {error:"Incomplete fund prices in the selected window."};
     const total = () => hold.tqqq + hold.sqqq + hold.jepq + hold.tlt + hold.bil;
     const openRatio=data.anchorOpenRatio?.[p.anchorKey||"jepq"];
@@ -867,7 +882,7 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
   }
   function seriesReturns(equity) { const r = []; for (let i = 1; i < equity.length; i++) r.push(equity[i] / equity[i - 1] - 1); return r; }
 
-  const API = { warmup, weightDrift, sleeveDrift, exceedsBand, targetChange, mean, std, clip, percentile, dow, computeIndicators, computeADX, computeER,
+  const API = { volatilityAllocation, warmup, weightDrift, sleeveDrift, exceedsBand, targetChange, mean, std, clip, percentile, dow, computeIndicators, computeADX, computeER,
     signalIndicators, trendState, lateMoves, provisionalTarget,
     lookupSqqqFrac, whipsawActive, targetWeights, anchorSeriesFor, runBacktest, buyHold, buyHoldAfterTax, benchmarkShortShare, fifoTax, metrics, drawdownSeries, seriesReturns };
   if (typeof module !== "undefined" && module.exports) module.exports = API;
@@ -918,6 +933,27 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
   let params = structuredClone(DEFAULTS);
   let prevAnchor = params.anchorKey;
   let versions = [];
+  const candidates = [{"id":"ref85","name":"85/15 · 10% band","color":"#215bd4","dynamic":false,"params":{"initialCapital":100000,"startDate":"2026-06-18","endDate":"2026-12-10","enginePct":85,"anchorKey":"jepq","anchorYield":10,"smaWindow":20,"volWindow":20,"volThresh":60,"rsiWindow":14,"rsiOverheat":75,"rsiOversold":30,"wTrend":0.4,"wVol":0.3,"wRsiHot":0.3,"wRsiCold":-0.3,"vixThresh":35,"lookup":[{"h":0,"f":0},{"h":0.3,"f":0.214},{"h":0.4,"f":0.4},{"h":0.7,"f":0.7140000000000001},{"h":1,"f":1}],"vetoRsiOversold":true,"safetySwitch":true,"jepqRouteIncome":false,"whipsaw":false,"whipsawDetector":"both","adxWindow":14,"adxThresh":20,"erWindow":10,"erThresh":0.3,"rebalance":"signal","executeTiming":"sameClose","rebalanceBand":10,"signalLagDays":1,"accountType":"taxable","stRate":35,"ltRate":15,"incomeRate":35,"tradingCostBps":5,"extraMgmtFeePct":0,"riskFreePct":4.3,"trendBuffer":0,"bearShortOnly":false,"closeFill":"realistic"}},{"id":"balanced70","name":"70/30 · 5% band","color":"#008269","dynamic":false,"params":{"initialCapital":100000,"startDate":"2026-06-18","endDate":"2026-12-10","enginePct":70,"anchorKey":"jepq","anchorYield":10,"smaWindow":20,"volWindow":20,"volThresh":60,"rsiWindow":14,"rsiOverheat":75,"rsiOversold":30,"wTrend":0.4,"wVol":0.3,"wRsiHot":0.3,"wRsiCold":-0.3,"vixThresh":35,"lookup":[{"h":0,"f":0},{"h":0.3,"f":0.214},{"h":0.4,"f":0.4},{"h":0.7,"f":0.7140000000000001},{"h":1,"f":1}],"vetoRsiOversold":true,"safetySwitch":true,"jepqRouteIncome":false,"whipsaw":false,"whipsawDetector":"both","adxWindow":14,"adxThresh":20,"erWindow":10,"erThresh":0.3,"rebalance":"signal","executeTiming":"sameClose","rebalanceBand":5,"signalLagDays":1,"accountType":"taxable","stRate":35,"ltRate":15,"incomeRate":35,"tradingCostBps":5,"extraMgmtFeePct":0,"riskFreePct":4.3,"trendBuffer":0,"bearShortOnly":false,"closeFill":"realistic"}},{"id":"vol70","name":"70/30 · Volatility target","color":"#c33272","dynamic":true,"params":{"initialCapital":100000,"startDate":"2026-06-18","endDate":"2026-12-10","enginePct":70,"anchorKey":"jepq","anchorYield":10,"smaWindow":20,"volWindow":20,"volThresh":60,"rsiWindow":14,"rsiOverheat":75,"rsiOversold":30,"wTrend":0.4,"wVol":0.3,"wRsiHot":0.3,"wRsiCold":-0.3,"vixThresh":35,"lookup":[{"h":0,"f":0},{"h":0.3,"f":0.214},{"h":0.4,"f":0.4},{"h":0.7,"f":0.7140000000000001},{"h":1,"f":1}],"vetoRsiOversold":true,"safetySwitch":true,"jepqRouteIncome":false,"whipsaw":false,"whipsawDetector":"both","adxWindow":14,"adxThresh":20,"erWindow":10,"erThresh":0.3,"rebalance":"signal","executeTiming":"sameClose","rebalanceBand":5,"signalLagDays":1,"accountType":"taxable","stRate":35,"ltRate":15,"incomeRate":35,"tradingCostBps":5,"extraMgmtFeePct":0,"riskFreePct":4.3,"trendBuffer":0,"bearShortOnly":false,"closeFill":"realistic"}}];
+  function comparisonControls(){
+    const host=$("candidateVersions");
+    const inputs=candidates.map(v=>{
+      const label=document.createElement("label"),box=document.createElement("input");
+      box.type="checkbox";box.dataset.candidate=v.id;box.style.accentColor=v.color;
+      try{box.checked=localStorage.getItem("paper_compare_"+v.id)==="1"}catch{}
+      label.className="chip";label.style.borderColor=v.color;
+      label.append(box,document.createTextNode(" "+v.name));host.append(label);
+      return box;
+    });
+    const all=document.createElement("button");
+    all.className="btn";host.append(all);
+    const sync=()=>{all.textContent=inputs.every(x=>x.checked)?"Hide three":"Compare all three"};
+    function changed(){
+      for(const box of inputs)try{localStorage.setItem("paper_compare_"+box.dataset.candidate,box.checked?"1":"0")}catch{}
+      sync();run();
+    }
+    all.onclick=()=>{const show=!inputs.every(x=>x.checked);inputs.forEach(x=>x.checked=show);changed()};
+    inputs.forEach(x=>x.onchange=changed);sync();
+  }
   let backup, ownerPanel, freshBrowser = false;
   let editingVersionId = null;
   let compare = { qqq: true, tqqq: true, sqqq: true, ver: {} };
@@ -1250,9 +1286,9 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
   }
 
   // build one full run with pretax + after-tax (display) metrics
-  function buildRun(p, includeSqqq = false) {
+  function buildRun(p, includeSqqq = false, dynamic = false) {
     p = { ...DEFAULTS, ...p };
-    const bt = E.runBacktest(D, p);
+    const bt = E.runBacktest(D, p, dynamic);
     if (bt.error) return { error: bt.error };
     const taxable = p.accountType === "taxable";
     const eq = taxable ? bt.equityAT : bt.equity;
@@ -1290,7 +1326,8 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
       const invalid=settingsProblem(p);
       if(invalid)throw Error(invalid);
       updateSummary();
-      const selected=versions.filter(v=>compare.ver[v.id]!==false);
+      const overlays=candidates.filter(v=>document.querySelector('[data-candidate="'+v.id+'"]')?.checked);
+      const selected=versions.filter(v=>compare.ver[v.id]!==false).concat(overlays);
       const common=Math.max(...[p,...selected.map(v=>({...DEFAULTS,...v.params}))].map(E.warmup));
       if (!D.dates[common]) throw Error("Insufficient shared history");
       if(p.startDate<D.dates[common]) p.startDate=D.dates[common];
@@ -1300,9 +1337,9 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
       }
       const cur = buildRun(p,compare.sqqq!==false);
       if(cur.error) throw Error(cur.error);
-      const versionRuns = versions.map(v => {
+      const versionRuns = versions.concat(overlays).map(v => {
         const run=buildRun({...DEFAULTS,...v.params,startDate:p.startDate,endDate:p.endDate,initialCapital:p.initialCapital,
-          riskFreePct:p.riskFreePct,accountType:p.accountType,stRate:p.stRate,ltRate:p.ltRate,incomeRate:p.incomeRate});
+          riskFreePct:p.riskFreePct,accountType:p.accountType,stRate:p.stRate,ltRate:p.ltRate,incomeRate:p.incomeRate},false,overlays.includes(v)&&v.dynamic);
         if(compare.ver[v.id]!==false && (run.error||run.bt.dates[0]!==cur.bt.dates[0])) throw Error(v.name+" requires more shared history");
         return {v,run};
       });
@@ -1505,7 +1542,7 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
     const { versionRuns } = lastRun;
     const cb = (id, label, checked, color) => `<label style="display:inline-flex;align-items:center;gap:4px;margin-right:12px"><input type="checkbox" data-cmp="${id}" ${checked ? "checked" : ""}>${color ? `<span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:${color}"></span>` : ""}${label}</label>`;
     let html = "<b>Compare:</b> ";
-    versionRuns.forEach(vr => { html += cb("ver:" + vr.v.id, vr.v.name, compare.ver[vr.v.id] !== false, vr.v.color); });
+    versionRuns.filter(vr=>!candidates.includes(vr.v)).forEach(vr => { html += cb("ver:" + vr.v.id, vr.v.name, compare.ver[vr.v.id] !== false, vr.v.color); });
     html += cb("qqq", "QQQ", compare.qqq) + cb("tqqq", "TQQQ", compare.tqqq) + cb("sqqq", "SQQQ", compare.sqqq!==false, "#ea580c");
     $("compareSel").innerHTML = html;
     document.querySelectorAll("[data-cmp]").forEach(el => el.onchange = () => {
@@ -1601,7 +1638,7 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
       if (!s) { for (const k of ["lrs_state_v3", "lrs_state_v2"]) { const o = JSON.parse(localStorage.getItem(k)); if (o && (o.params || (o.versions && o.versions.length))) { s = o; migrated = true; break; } } }
       if (!s) {
         freshBrowser = true;
-        const seed = [{"id":"v1796998499100","name":"20daySMANearClose85TQQQ10RebalanceBand","color":"#d97706","params":{"initialCapital":100000,"startDate":"2026-06-18","endDate":"2026-12-10","enginePct":85,"anchorKey":"jepq","anchorYield":10,"smaWindow":20,"volWindow":20,"volThresh":60,"rsiWindow":14,"rsiOverheat":75,"rsiOversold":30,"wTrend":0.4,"wVol":0.3,"wRsiHot":0.3,"wRsiCold":-0.3,"vixThresh":35,"lookup":[{"h":0,"f":0},{"h":0.3,"f":0.214},{"h":0.4,"f":0.4},{"h":0.7,"f":0.7140000000000001},{"h":1,"f":1}],"vetoRsiOversold":true,"safetySwitch":true,"jepqRouteIncome":false,"whipsaw":false,"whipsawDetector":"both","adxWindow":14,"adxThresh":20,"erWindow":10,"erThresh":0.3,"rebalance":"signal","executeTiming":"sameClose","rebalanceBand":10,"signalLagDays":1,"accountType":"taxable","stRate":35,"ltRate":15,"incomeRate":35,"tradingCostBps":5,"extraMgmtFeePct":0,"riskFreePct":4.3}}];
+        const seed = [{"id":"v1796998499100","name":"20daySMANearClose85TQQQ10RebalanceBand","color":"#d97706","params":{"initialCapital":100000,"startDate":"2026-06-18","endDate":"2026-12-10","enginePct":85,"anchorKey":"jepq","anchorYield":10,"smaWindow":20,"volWindow":20,"volThresh":60,"rsiWindow":14,"rsiOverheat":75,"rsiOversold":30,"wTrend":0.4,"wVol":0.3,"wRsiHot":0.3,"wRsiCold":-0.3,"vixThresh":35,"lookup":[{"h":0,"f":0},{"h":0.3,"f":0.214},{"h":0.4,"f":0.4},{"h":0.7,"f":0.7140000000000001},{"h":1,"f":1}],"vetoRsiOversold":true,"safetySwitch":true,"jepqRouteIncome":false,"whipsaw":false,"whipsawDetector":"both","adxWindow":14,"adxThresh":20,"erWindow":10,"erThresh":0.3,"rebalance":"signal","executeTiming":"sameClose","rebalanceBand":10,"signalLagDays":1,"accountType":"taxable","stRate":35,"ltRate":15,"incomeRate":35,"tradingCostBps":5,"extraMgmtFeePct":0,"riskFreePct":4.3}},{"id":"v1798553427988","name":"85TQQQ15JepqBearMarketShortingOnly5RebalanceBand","color":"#d97706","params":{"initialCapital":100000,"startDate":"2015-01-01","endDate":"2026-12-28","enginePct":85,"anchorKey":"jepq","anchorYield":10,"smaWindow":20,"volWindow":20,"volThresh":60,"rsiWindow":14,"rsiOverheat":75,"rsiOversold":30,"wTrend":0.4,"wVol":0.3,"wRsiHot":0.3,"wRsiCold":-0.3,"vixThresh":35,"lookup":[{"h":0,"f":0},{"h":0.3,"f":0.214},{"h":0.4,"f":0.4},{"h":0.7,"f":0.7140000000000001},{"h":1,"f":1}],"vetoRsiOversold":true,"safetySwitch":true,"jepqRouteIncome":false,"whipsaw":false,"whipsawDetector":"both","adxWindow":14,"adxThresh":20,"erWindow":10,"erThresh":0.3,"rebalance":"signal","executeTiming":"sameClose","rebalanceBand":5,"signalLagDays":1,"accountType":"taxable","stRate":35,"ltRate":15,"incomeRate":35,"tradingCostBps":5,"extraMgmtFeePct":0,"riskFreePct":4.3,"trendBuffer":0,"bearShortOnly":true,"closeFill":"realistic"}}];
         if (seed.length) {
           s = { versions: seed.map(v => ({ ...v, params: { ...DEFAULTS, ...v.params } })) };
           migrated = true;
@@ -2194,6 +2231,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     $("foot").innerHTML = `Anchors before their launch are calibrated proxies. Leveraged-ETF prices include fund expense ratios. Taxes are modeled (first-in first-out lots, yearly payment, no wash-sale rule) — an approximation, not tax advice. ADX = Average Directional Index (whipsaw); the ADX <i>anchor</i> is the Adams Diversified Equity Fund. Educational tool, not investment advice.`;
     restore(); let _theme = false; try { _theme = localStorage.getItem("lrs_theme") === "dark"; } catch (e) {} applyTheme(_theme); buildControls(); updateSummary(); renderAlerts(); loadPaperCfg(); renderPaperPanel();
     $("themeToggle").onclick = () => applyTheme(!document.body.classList.contains("dark"));
+    comparisonControls();
     $("btnRun").onclick = run;
     document.addEventListener("input",ev=>{
       if(ev.target.matches("input[type=number][id^=c_],[data-lk]")&&(!lastRun||settingsProblem(readParams())))run();
