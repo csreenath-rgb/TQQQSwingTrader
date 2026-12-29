@@ -333,7 +333,15 @@ export async function signalAlerts(env, opts = {}) {
     const failures=[];
     const { list, activeName, activeId } = await alertStrategies(env,failures);
     if (!list.length&&!failures.length) return { ...result, status: "no-strategies" };
-    const s = await loadSeries(env, today + "~", today,[],days,list.some(x=>x.params.bearShortOnly));   // must include TODAY's completed close
+    // An unavailable QQQ feed must not block strategies that only need TQQQ and VIX.
+    const needsBear=list.some(x=>x.params.bearShortOnly);
+    let s, bearError;
+    try{s=await loadSeries(env,today+"~",today,[],days,needsBear)}
+    catch(error){
+      if(!needsBear||list.every(x=>x.params.bearShortOnly))throw error;
+      bearError=error;
+      s=await loadSeries(env,today+"~",today,[],days,false);
+    }
     result.asof = today; result.source = s.source;
     const sig = hash(JSON.stringify(list.map(x => [x.id||null,x.name, x.params])));
     if (st.sig && st.sig !== sig) {
@@ -348,6 +356,7 @@ export async function signalAlerts(env, opts = {}) {
       try {
       if((duplicates&&!x.id)||(x.id&&list.filter(y=>y.id===x.id).length>1))throw Error("Ambiguous strategy identity");
       const p = { ...ENGINE_DEFAULTS, ...x.params }, alab = String(p.anchorKey || "jepq").toUpperCase();
+      if(p.bearShortOnly&&bearError)throw bearError;
       const tw = computeTarget(s, p);
       const tgt = {tqqq:tw.tqqq,sqqq:tw.sqqq,jepq:tw.jepq,tlt:tw.tlt,bil:tw.bil};
       const priorKey="name:"+x.name;
@@ -357,26 +366,27 @@ export async function signalAlerts(env, opts = {}) {
         if(key!==priorKey)delete st.strategies[priorKey];
         if(!x.name.startsWith("id:")&&!x.name.startsWith("name:"))delete st.strategies[x.name];
       }
-      const {drift,threshold:thr,changed} = globalThis.Engine.targetChange(pt,tgt,p);
+      const {drift,threshold:thr,changed} = globalThis.Engine.targetChange(pt,tgt,p,prev?.anchorKey);
       const head = tw.whip ? "Whipsaw → TLT" : stateLabel(tw.h), bd = breakdown(tw, p);
       if (prev && (changed || opts.force)) {
         const tag = `${label}  [${p.enginePct}% engine / ${alab} anchor]` + (activeName && (activeId&&x.id?activeId!==x.id:x.name!==activeName) ? "  (alerts only — not the active paper strategy)" : "");
-        const prevStr = pt.tqqq != null ? pctw(pt, alab) : "n/a";
+        const prevStr = pt.tqqq != null ? pctw(pt, (prev.anchorKey||alab).toUpperCase()) : "n/a";
         const body = `LEVERAGED ROTATION — TARGET CHANGE\nStrategy: ${tag}\nAs of ${today} close\n\nState : ${head}  (hedge score ${tw.h.toFixed(2)} / 1.0)\nTarget: ${pctw(tw, alab)}\nPrev  : ${prevStr}\n\nSignals: ${bd}\n\nAnchor sleeve = ${alab}. ${cadenceText(p)}\nEducational tool, not investment advice.`;
         out.push({ kind: "signal", strategy: label, subject: `[Strategy] ${label}: TARGET → ${head} (${pctw(tw, alab)})`, body });
       }
       result.messages.push({ id:x.id,strategy: label, state: head, h: +tw.h.toFixed(3), target: pctw(tw, alab), drift: +drift.toFixed(4), threshold: thr, alert: !!(prev && (changed || opts.force)), initialized: !prev });
-      st.strategies[key] = { asof: today, state: head, score: +tw.h.toFixed(4), target: tgt, breakdown: bd, updated: now.toISOString() };
+      st.strategies[key] = { anchorKey:p.anchorKey, asof: today, state: head, score: +tw.h.toFixed(4), target: tgt, breakdown: bd, updated: now.toISOString() };
       }catch(error){
         failures.push(label+" — "+error.message);
       }
     }
     if(failures.length){
       result.failures=failures;
-      out.push({kind:"error",subject:"[Strategy] Incomplete alert coverage "+today,
+      if(opts.final||opts.dry||!opts.trigger?.startsWith("cron "))out.push({kind:"error",subject:"[Strategy] Incomplete alert coverage "+today,
         body:"Unable to evaluate these strategies\n"+failures.join("\n")});
     }
-    st.lastSession = today;
+    // Keep the scheduled retry eligible while retaining successful per-strategy checkpoints.
+    if(!failures.length)st.lastSession = today;
     result.status = failures.length?"partial":out.length ? "alerted" : "no-change";
   } catch (e) {
     out.length=0;

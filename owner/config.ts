@@ -13,7 +13,16 @@ const strategy=z.object({
     executeTiming:z.enum(["sameClose","nextOpen"]),
     rebalance:z.enum(["signal","weekly","monthly","daily"]),
     rebalanceBand:z.number().min(0).max(100),
-    lookup:z.array(z.object({h:z.number().min(0).max(1),f:z.number().min(0).max(1)})).min(1).max(50),
+    whipsawDetector:z.enum(["both","either","adx","er"]),
+    smaWindow:z.number().int().min(5).max(250),
+    volWindow:z.number().int().min(5).max(120),
+    rsiWindow:z.number().int().min(2).max(50),
+    adxWindow:z.number().int().min(5).max(50),
+    erWindow:z.number().int().min(3).max(40),
+    wTrend:z.number().min(0).max(1),wVol:z.number().min(0).max(1),
+    wRsiHot:z.number().min(0).max(1),wRsiCold:z.number().min(-1).max(0),
+    lookup:z.array(z.object({h:z.number().min(0).max(1),f:z.number().min(0).max(1)})).min(1).max(50)
+      .refine(rows=>rows.every((row,i)=>!i||row.h>rows[i-1].h),"Hedge scores must increase"),
     trendBuffer:z.number().min(0).max(8).optional()
   })
 });

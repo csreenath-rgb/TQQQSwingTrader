@@ -143,6 +143,8 @@ export const isSameDay = p => (p && p.executeTiming) === "sameClose";
 // using today's adjustment factor when available, with high/low widened to it.
 export function patchToday(X, meta, today, prev) {
   const m = meta || {};
+  if(m.regularMarketTime!=null&&(!Number.isFinite(m.regularMarketPrice)||m.regularMarketPrice<=0))
+    throw Error("Missing live quote for current session");
   // Preserve the absence of a daily range even if the live quote is valid.
   if(![X.high[today],X.low[today]].every(x=>Number.isFinite(x)&&x>0))X.missingRange=today;
   const ratio=X.adj[today]>0&&X.close[today]>0?X.adj[today]/X.close[today]:1;

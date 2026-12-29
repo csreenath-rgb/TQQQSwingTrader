@@ -535,7 +535,7 @@
   function renderAnnual() {
     const { cur } = lastRun;
     const years = Object.keys(cur.m.yearReturns);
-    const bar = (label, mm, color) => ({ label, data: years.map(y => (mm.yearReturns[y] ?? null) * 100), backgroundColor: color, borderWidth: 0, categoryPercentage: 0.8, barPercentage: 0.9 });
+    const bar = (label, mm, color) => ({ label, data: years.map(y => mm.yearReturns[y]==null ? null : mm.yearReturns[y]*100), backgroundColor: color, borderWidth: 0, categoryPercentage: 0.8, barPercentage: 0.9 });
     const sets = [bar("Strategy", cur.m, cssVar("--ink"))];
     for(const {v,run} of lastRun.versionRuns) if(compare.ver[v.id]!==false) sets.push(bar(v.name,run.m,v.color));
     if (compare.qqq) sets.push(bar("QQQ", cur.mQ, "#64748b"));

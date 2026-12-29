@@ -94,6 +94,11 @@ test("Worker migrates legacy settings and rejects stale writes and manual reques
     await kv.put("config",process.env.LIVE_CFG||JSON.stringify({activeStrategy:v,alertStrategies:[v]}));
     const cfg=await (await call("/config")).json();
     assert.equal(cfg.revision,1,JSON.stringify(cfg.error));
+    for(const invalid of [{whipsaw:true,whipsawDetector:"unknown"},{wTrend:-1},{lookup:[{h:0,f:0},{h:0,f:1}]}]){
+      const activeStrategy={...v,params:{...v.params,...invalid}};
+      assert(!(await call("/config",{revision:1,activeStrategy})).ok);
+      assert.equal((await (await call("/config")).json()).revision,1);
+    }
     const responses=await Promise.all([{alertStrategies:[]},{activeStrategy:cfg.activeStrategy}].map(update=>call("/config",{revision:1,...update})));
     assert.deepEqual(responses.map(x=>x.status).sort(),[200,409]);
     assert.equal((await call("/rebalance",{revision:1,targets:target})).status,409);

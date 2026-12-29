@@ -216,8 +216,15 @@
     return weightDrift(pick(a),pick(b));
   }
   function exceedsBand(drift, band) { return drift > band + 1e-10; }
-  function targetChange(a,b,p) {
-    const drift=sleeveDrift(a,b);
+  function targetChange(a,b,p,priorAnchor=p.anchorKey) {
+    // The legacy jepq slot represents the selected anchor, which can change between saves.
+    const bySymbol=(w,key)=>{
+      const weights={tqqq:w.tqqq,sqqq:w.sqqq,tlt:w.tlt,bil:w.bil};
+      weights[key]=(weights[key]??0)+(w.jepq??0);
+      return weights;
+    };
+    const drift=priorAnchor===p.anchorKey?sleeveDrift(a,b):
+      weightDrift(bySymbol(a,priorAnchor),bySymbol(b,p.anchorKey));
     const threshold=p.rebalance==="signal" ? (p.rebalanceBand ?? 5)/100 : .005;
     return {drift, threshold, changed:exceedsBand(drift,threshold)};
   }
@@ -349,13 +356,23 @@
     }
     // Next-open fills: when opening prices exist, the position held overnight earns close(i-1)->open(i),
     // the rebalance happens at the open, and the new weights earn open(i)->close(i) -- like the live account.
-    const hasOpen = !!(data.tqqq_open && data.sqqq_open && data.tlt_open && data.tqqq_open.length === N);
     // Optional return-only overrides (`*_px`): e.g. price-only series for an account that is not credited
     // dividends (Alpaca paper). Signals above still use the dividend-adjusted series, exactly like the live Worker.
     const PX = { tqqq: data.tqqq_px || data.tqqq, sqqq: data.sqqq_px || data.sqqq, tlt: data.tlt_px || data.tlt };
     const OPX = { tqqq: data.tqqq_open_px || data.tqqq_open, sqqq: data.sqqq_open_px || data.sqqq_open, tlt: data.tlt_open_px || data.tlt_open };
     const anchorRet = data.anchor_px || anchorSeries;
     const bilRet = data.bil_px || (data.anchors && data.anchors.bil);
+    const validSeries=(series,first)=>{
+      if(!Array.isArray(series))return false;
+      for(let i=first;i<=i1;i++)if(!Number.isFinite(series[i])||series[i]<=0)return false;
+      return true;
+    };
+    const hasOpen=Object.values(OPX).some(series=>series!=null);
+    if(!sameClose&&hasOpen&&!Object.values(OPX).every(series=>validSeries(series,i0+1)))
+      return {error:"Incomplete opening prices for next-open simulation."};
+    if((p.anchorKey&&p.anchorKey!=="jepq"&&!data.anchors?.[p.anchorKey]&&!data.anchor_px)||
+       ![...Object.values(PX),anchorRet,...(p.bearShortOnly?[bilRet]:[])].every(series=>validSeries(series,i0)))
+      return {error:"Incomplete fund prices in the selected window."};
     const total = () => hold.tqqq + hold.sqqq + hold.jepq + hold.tlt + hold.bil;
     const openRatio=data.anchorOpenRatio?.[p.anchorKey||"jepq"];
     let anchorOpen=null, anchorFallbackDays=0, bilOpen=null, bilFallbackDays=0;
@@ -407,22 +424,23 @@
       hold.tqqq *= up; hold.sqqq *= dn; V = total();
     }
     function accountForTax(i) {
-      let stNet = yrST + stCarry, ltNet = yrLT + ltCarry;
+      // Loss carryovers are fixed dollars. Only current returns scale with remaining capital.
+      let stNet = yrST*investedScale + stCarry, ltNet = yrLT*investedScale + ltCarry;
       if(stNet * ltNet < 0) { const offset = Math.min(Math.abs(stNet), Math.abs(ltNet)); stNet -= Math.sign(stNet)*offset; ltNet -= Math.sign(ltNet)*offset; }
-      const liability=taxOn ? (Math.max(0,stNet)*stRate+Math.max(0,ltNet)*ltRate+Math.max(0,yrInc)*incRate) : 0;
-      accrued=liability*investedScale;
+      const liability=taxOn ? (Math.max(0,stNet)*stRate+Math.max(0,ltNet)*ltRate+Math.max(0,yrInc)*incRate*investedScale) : 0;
+      accrued=liability;
       equityAT.push(V*investedScale-accrued);
       // A reporting cutoff does not settle tax. Transfer accrued amounts only
       // at a calendar boundary and scale subsequent investments by the payment.
       const date=data.dates[i];
       const settled=date.endsWith("-12-31")||(data.dates[i+1]&&yearOf(data.dates[i+1])!==yearOf(date));
       if(!settled && i!==i1)return;
+      totST += Math.max(0, yrST)*investedScale; totLT += Math.max(0, yrLT)*investedScale; totInc += Math.max(0, yrInc)*investedScale;
       if(settled){
         investedScale=V>0?equityAT.at(-1)/V:0;
         totTax+=accrued;accrued=0;
         stCarry=Math.min(0,stNet);ltCarry=Math.min(0,ltNet);
       }
-      totST += Math.max(0, yrST); totLT += Math.max(0, yrLT); totInc += Math.max(0, yrInc);
       yrST = 0; yrLT = 0; yrInc = 0;
     }
 

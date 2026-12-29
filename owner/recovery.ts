@@ -168,12 +168,18 @@ async function advance(s:Services,day:string){
       job.results=[...sales,...locked,...buys];
       if(!buys.length)return "filled";
     }
+    const closeDeadline=Date.parse(now.next_close)-5000;
     const queue=job.results.filter(a=>a.status==="waiting"&&a.side===(sellPhase?"sell":"buy"));
     for(const a of queue){
-      if(!pre&&Date.now()>=Date.parse(now.next_close)-5000)throw new Stop("Market closing");
+      if(!pre&&Date.now()>=closeDeadline)throw new Stop("Market closing");
       // An uncertain request is looked up by client ID on the next tick, never resubmitted.
       a.status="confirming";
       await checkpoint();
+      // A slow database write can cross the submission deadline.
+      if(!pre&&Date.now()>=closeDeadline){
+        a.status="waiting";
+        throw new Stop("Market closing before submission");
+      }
       const size=a.notional?{notional:a.notional}:{qty:state.qty[a.symbol]};
       verify(a,await broker("/v2/orders","POST",{symbol:a.symbol,side:a.side,...size,type:"market",time_in_force:"day",client_order_id:a.client}));
       await checkpoint();

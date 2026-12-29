@@ -350,9 +350,15 @@ def evaluate(p, dates, tq, vx, hi, lo, cl, qq=None, at_index=None):
           + (" · OVERSOLD-VETO" if tw['vetoed'] else ""))
     return dates[i], tw, bd
 
-def allocation_change(tw, previous, params):
+def allocation_change(tw, previous, params, prior_anchor=None):
     target = {key: tw[key] for key in ("tqqq", "sqqq", "jepq", "tlt", "bil")}
-    drift = sum(abs(value - previous.get(key, 0)) for key, value in target.items())
+    def symbols(weights, anchor):
+        values = {k: weights.get(k, 0) for k in target if k != "jepq"}
+        values[anchor] = values.get(anchor, 0) + weights.get("jepq", 0)
+        return values
+    anchor = params.get("anchorKey", "jepq")
+    old, new = symbols(previous, prior_anchor or anchor), symbols(target, anchor)
+    drift = sum(abs(new.get(k, 0) - old.get(k, 0)) for k in sorted(old.keys() | new.keys()))
     threshold = float(params.get("rebalanceBand", 5)) / 100 if params.get("rebalance") == "signal" else 0.005
     return target, drift, threshold, drift > threshold + 1e-10
 
@@ -402,13 +408,13 @@ def main():
         else:
             name+=f" [{s['id']}]"
         prev = prior or {}; pw_ = prev.get("target", {})
-        tgt, drift, thr, changed = allocation_change(tw, pw_, p)
+        tgt, drift, thr, changed = allocation_change(tw, pw_, p, prev.get("anchorKey"))
         head = "Whipsaw → TLT" if tw["whip"] else tw["state"]
         tag = f"{name}  [{int(p['enginePct'])}% engine / {alab} anchor]"
         print(f"[{name}] as of {asof}: {head} (score {tw['h']:.2f}) -> {pctw(tw,alab)}  changed={changed} (drift {drift:.3f} vs threshold {thr:.3f})")
         print("   " + bd)
         if changed or force:
-            prev_str = pctw({**tw, **{k:pw_.get(k,0) for k in tgt}}, alab) if pw_ else "n/a (first run)"
+            prev_str = pctw({**tw, **{k:pw_.get(k,0) for k in tgt}}, (prev.get("anchorKey") or alab).upper()) if pw_ else "n/a (first run)"
             _mode = p.get("rebalance", "weekly"); _bp = p.get("rebalanceBand", 5)
             if _mode == "signal": cadence = f"Evaluated each trading day; rebalances only when drift exceeds the {_bp}% band."
             elif _mode == "daily": cadence = "Rebalances every trading day."
@@ -424,7 +430,7 @@ def main():
             else: deliver_manual(subject,body)
         else:
             print("   no change — no alert sent")
-        sstate[key] = {"asof": asof, "state": head, "score": round(tw["h"],4), "target": tgt,
+        sstate[key] = {"anchorKey": p.get("anchorKey","jepq"), "asof": asof, "state": head, "score": round(tw["h"],4), "target": tgt,
                         "breakdown": bd, "updated": dt.datetime.utcnow().isoformat()+"Z"}
     if not dry and not data_file:
         json.dump(state, open(STATE,"w"), indent=2); print("state.json updated")

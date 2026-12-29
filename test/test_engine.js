@@ -48,6 +48,20 @@ ok("taxable: after-tax < pretax & taxes>0", atF<preF && tx.tax.total>0);
 ok("taxable: gains mostly short-term (weekly)", tx.tax.pctShortTerm>0.8);
 console.log(`     taxable strat: pretax $${Math.round(preF).toLocaleString()} -> after-tax $${Math.round(atF).toLocaleString()} (${pct(atF/preF-1)} hit); ST%=${pct(tx.tax.pctShortTerm)}; total tax $${Math.round(tx.tax.total).toLocaleString()}`);
 
+// Year-end income tax reduces reinvestment but must not shrink prior dollar losses.
+{
+  const d=structuredClone(DATA);
+  for(const a of [...Object.values(d),...Object.values(d.anchors)])if(Array.isArray(a)&&a!==d.dates)a.fill(100);
+  const i=d.dates.indexOf("2025-12-31");
+  d.tqqq[i]=90;d.sqqq[i+1]=120;
+  const r=E.runBacktest(d,{...base,executeTiming:"sameClose",closeFill:"exact",enginePct:50,
+    rebalance:"daily",accountType:"taxable",startDate:d.dates[i-1],endDate:d.dates[i+1],
+    wTrend:1,wVol:0,wRsiHot:0,wRsiCold:0,safetySwitch:false,vetoRsiOversold:false,
+    tradingCostBps:0,anchorYield:10,incomeRate:50,stRate:35,jepqRouteIncome:false});
+  const y=.1/252,scale=1-(50000*y*.5)/95000,loss=5000+2500*y/(1-y);
+  const expected=(9500*scale-loss)*.35+47500*y*scale*.5;
+  ok("a loss carry stays fixed after annual income tax",Math.abs(r.tax.accrued-expected)<1e-6);
+}
 // buy&hold after-tax: liquidation value at each point (basis untaxed, terminal = LT haircut, gains taxed throughout)
 const tqbh=E.buyHold(DATA.tqqq,DATA.dates,bt.dates,1e5);
 const tqAT=E.buyHoldAfterTax(tqbh,bt.dates,{...base,accountType:"taxable"});

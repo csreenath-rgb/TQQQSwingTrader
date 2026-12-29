@@ -95,6 +95,28 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
         await f.tick();assert.equal(f.orders.length,1);
       }
     });
+    await t.test("a checkpoint crossing the closing deadline cannot submit",async()=>{
+      const f=await fixture(),broker=f.services.broker,real=Date.now;
+      let offset=0;
+      f.services.broker=async(...args)=>{
+        const r=await broker(...args);
+        if(args[0]==="/v2/clock")r.next_close=new Date(real()+20000).toISOString();
+        return r;
+      };
+      f.services.db=new Proxy(db,{get(target,key){
+        if(key==="prepare")return sql=>{
+          const stmt=db.prepare(sql);
+          if(!sql.startsWith("UPDATE recovery SET body=? WHERE"))return stmt;
+          return {bind(...args){return {async run(){
+            const result=await stmt.bind(...args).run();offset=30000;return result;
+          }}}};
+        };
+        const value=target[key];return typeof value==="function"?value.bind(target):value;
+      }});
+      Date.now=()=>real()+offset;
+      try{assert.equal((await f.begin()).status,"review");assert.equal(f.orders.length,0)}
+      finally{Date.now=real}
+    });
     const split=[{symbol:"TQQQ",weight:.85},{symbol:"JEPQ",weight:.15}];
     await t.test("pending cancellation freezes sibling sales while the ticket is tracked",async()=>{
       for(const outcome of ["canceled","filled"]){
@@ -297,7 +319,7 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
       await db.prepare("UPDATE paper_config SET body=?").bind(JSON.stringify({activeStrategy:strategy})).run();
       const env={OWNER:db,CONFIG:await mf.getKVNamespace("CONFIG"),ALPACA_BASE:"https://broker.test",ALPACA_KEY:"x",ALPACA_SECRET:"x"};
       env.DATA_URL="mock";
-      let sessionClose="16:00",staleQqq=false,marketOpen=true,nextOpen=today+"T18:30:00Z",missing=false; const asked=new Set();
+      let unavailable=false,sessionClose="16:00",staleQqq=false,marketOpen=true,nextOpen=today+"T18:30:00Z",missing=false; const asked=new Set();
       const chart=(name,close,adj,hi=close,lo=close)=>({chart:{result:[{timestamp:days.map(x=>Date.parse(x+"T15:00:00Z")/1000),
         meta:{regularMarketPrice:close.at(-1),regularMarketTime:now/1000-(name==="QQQ"&&staleQqq?7200:60)},
         indicators:{quote:[{close,high:missing&&name==="TQQQ"?[...hi.slice(0,-1),null]:hi,low:lo,open:close}],adjclose:[{adjclose:adj}]}}]}});
@@ -305,7 +327,7 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
       const answer=url=>{
         if(url==="mock")return Object.fromEntries(["dates","tqqq","tqqq_close","tqqq_high","tqqq_low","vix","qqq"].map(k=>[k,d[k].slice(0,-1)]));
         if(url.includes("yahoo")){
-          const name=decodeURIComponent(url).match(/chart\/([^?]+)/)[1]; asked.add(name);
+          const name=decodeURIComponent(url).match(/chart\/([^?]+)/)[1]; asked.add(name);if(unavailable&&name==="QQQ")throw Error("simulated QQQ outage");
           return name==="TQQQ"?chart(name,tail("tqqq_close"),tail("tqqq"),tail("tqqq_high"),tail("tqqq_low")):chart(name,tail(name==="QQQ"?"qqq":"vix"),tail(name==="QQQ"?"qqq":"vix"));
         }
         if(url.includes("/v2/clock"))return {is_open:marketOpen,timestamp:new Date(now).toISOString(),next_open:nextOpen,next_close:today+"T18:00:00Z"};
@@ -327,7 +349,18 @@ test("Durable recovery, concurrency, read-only dashboard and event delivery",asy
         assert.equal((await worker.exports.signalAlerts(env,{now,force})).status,"before-close");
       sessionClose="13:00";
       const after=Date.parse(today+"T18:30:00Z");
-      assert(["alerted","no-change"].includes((await worker.exports.signalAlerts(env,{now:after})).status));
+      const mixed=[{name:"ordinary",params:{...strategy.params,bearShortOnly:false}},strategy];
+      await db.prepare("UPDATE paper_config SET body=?").bind(JSON.stringify({activeStrategy:strategy,alertStrategies:mixed})).run();
+      unavailable=true;
+      const partial=await worker.exports.signalAlerts(env,{now:after,trigger:"cron first"});
+      assert.equal(partial.status,"partial",JSON.stringify(partial));
+      assert.deepEqual(partial.messages.map(m=>m.strategy),["ordinary"]);
+      unavailable=false;
+      const retried=await worker.exports.signalAlerts(env,{now:after,final:true});
+      assert.equal(retried.messages.length,2);
+      assert.equal(retried.messages[0].alert,false);
+      await db.prepare("UPDATE paper_config SET body=?").bind(JSON.stringify({activeStrategy:strategy})).run();
+      assert(["alerted","no-change"].includes(retried.status));
       assert.equal((await worker.exports.signalAlerts(env,{now:after})).status,"already-ran");
       sessionClose="16:00";
       asked.clear();

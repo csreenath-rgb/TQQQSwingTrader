@@ -30,6 +30,20 @@ test("near-close decisions cannot see the closing volatility or directional read
   assert.equal(a.vix,d.vix[i-1]);assert.equal(a.adx,ind.adx[i-1]);
 });
 
+test("incomplete openings or missing anchor cannot silently change returns",()=>{
+  const q={...p,executeTiming:"nextOpen"};
+  const tlt_open=d.tlt_open.slice();tlt_open[d.dates.indexOf(q.endDate)]=null;
+  assert.match(E.runBacktest({...d,tlt_open},q).error,/opening prices/);
+  assert.match(E.runBacktest({...d,anchors:{...d.anchors,schd:null}},{...q,anchorKey:"schd"}).error,/fund prices/);
+});
+test("live quote timestamps alone cannot authorize stale closes",()=>{
+  assert.throws(()=>patchToday({},{regularMarketTime:1},"2026-12-24"),/Missing live quote/);
+});
+test("changing anchor funds counts both legs, merging BIL exposures",()=>{
+  const a={tqqq:.7,jepq:.3};
+  assert.equal(E.targetChange(a,a,{anchorKey:"jepi"},"jepq").drift,.6);
+  assert.equal(E.targetChange({bil:.3},{jepq:.3},{anchorKey:"bil"},"jepq").drift,0);
+});
 test("a live price cannot disguise either missing range field",()=>{
   const today="2026-12-24",days=d.dates.slice(0,d.dates.indexOf(today)+1).slice(-320);
   for(const key of ["high","low"]){
