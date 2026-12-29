@@ -16,13 +16,14 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def read(path):
-    if path not in ("/account", "/runs") or os.environ["PAPER_WORKER_URL"].rstrip("/") != HOST:
+    if path not in ("/account", "/runs") or os.environ["PAPER_WORKER_URL"].strip().rstrip("/") != HOST:
         raise ValueError()
     token = os.environ["PAPER_ACCESS_TOKEN"]
     if not token:
         raise ValueError()
     request = urllib.request.Request(HOST + path, method="GET",
-                                     headers={"x-access-token": token, "Accept": "application/json"})
+                                     headers={"x-access-token": token, "Accept": "application/json",
+                                              "User-Agent": "Mozilla/5.0 (compatible; PortfolioReconciliation/1.0)"})
     with urllib.request.build_opener(NoRedirect()).open(request, timeout=40) as response:
         return json.load(response)
 
@@ -99,8 +100,10 @@ def main():
         if live:
             print("Prior session rehearsal. Current holdings and equity are not compared to yesterday's close.")
         issue = ", ".join(dict.fromkeys(reconcile(account, log, day, live)))
-    except Exception:
-        pass
+    except urllib.error.HTTPError as error:
+        issue += f" (HTTP {error.code})"
+    except Exception as error:
+        issue += " (" + type(error).__name__ + ")"
     if issue:
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
             print("issue=Alpaca " + issue, file=out)
