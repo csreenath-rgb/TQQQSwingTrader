@@ -165,6 +165,8 @@ test("Real chart preserves daily labels, rolling window, annual overlays and inv
     assert.equal((await chart())[1].length,lengths.length+3);
     assert.equal(await page.evaluate(()=>localStorage.getItem("lrs_state_v4")),before);
     await page.click('[data-chart="equity"]');
+    const colors=await page.evaluate(()=>Chart.getChart("mainChart").data.datasets.map(x=>x.borderColor));
+    assert.equal(new Set(colors).size,colors.length);
     const lines=await page.evaluate(()=>Chart.getChart("mainChart").data.datasets.map(x=>[x.label,x.data]));
     for(const v of candidates){
       const p={...v.params,startDate:dates.at(-70),endDate:dates.at(-1)};

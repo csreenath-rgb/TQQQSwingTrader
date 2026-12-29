@@ -442,7 +442,16 @@
       }
       const cur = buildRun(p,compare.sqqq!==false);
       if(cur.error) throw Error(cur.error);
-      const versionRuns = versions.concat(overlays).map(v => {
+      // Resolve duplicate imported colors for display without editing backup records.
+      const used=new Set(["#64748b","#94a3b8","#ea580c","#cbd5e1",...candidates.map(v=>v.color)]);
+      const display=versions.map(v=>{
+        const saved=String(v.color||"").toLowerCase();
+        const color=saved&&!used.has(saved)?saved:
+          ["#7c3aed","#0891b2","#849000",...PALETTE].find(c=>!used.has(c))||saved;
+        used.add(color);
+        return {...v,color};
+      });
+      const versionRuns = display.concat(overlays).map(v => {
         const run=buildRun({...DEFAULTS,...v.params,startDate:p.startDate,endDate:p.endDate,initialCapital:p.initialCapital,
           riskFreePct:p.riskFreePct,accountType:p.accountType,stRate:p.stRate,ltRate:p.ltRate,incomeRate:p.incomeRate},false,overlays.includes(v)&&v.dynamic);
         if(compare.ver[v.id]!==false && (run.error||run.bt.dates[0]!==cur.bt.dates[0])) throw Error(v.name+" requires more shared history");
