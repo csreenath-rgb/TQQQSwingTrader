@@ -36,6 +36,15 @@ def notify(date, stage, url):
     return ok
 
 
+def failures(env):
+    issues = []
+    if env.get("PUBLIC_RESULT") != "success":
+        issues.append(env.get("STAGE") or "public verification setup or timeout")
+    if env.get("ACCOUNT_RESULT", "success") != "success":
+        issues.append(env.get("ACCOUNT_ISSUE") or "Alpaca setup or timeout")
+    return " / ".join(issues)
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["session"]:
         calendar = json.loads(Path("shadow/calendar.json").read_text())
@@ -49,6 +58,6 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["notify"]:
         url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
         sys.exit(0 if notify(os.getenv("SESSION") or "session unavailable",
-                             os.getenv("STAGE") or "setup or timeout", url) else 1)
+                             failures(os.environ), url) else 1)
     else:
         sys.exit(2)
