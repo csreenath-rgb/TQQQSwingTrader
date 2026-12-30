@@ -110,8 +110,11 @@ function render(){
     const v=ratio(a,n);return Number.isFinite(v)?v:null;
    })}));
  el("Candidate").hidden=!allocation;
- const sets=allocation?["TQQQ","SQQQ","JEPQ","TLT","BIL"].map((s,i)=>({label:s,backgroundColor:["#215bd4","#dc2626","#008269","#7c3aed","#c78c11"][i],
-   data:selected.map(d=>100*(d.accounts.find(a=>a.id===input("Candidate").value)!.weights as Record<string,number>)[s])})):lines;
+ const sets=allocation?["TQQQ","SQQQ","JEPQ","TLT","BIL","Cash"].map((s,i)=>({label:s,backgroundColor:["#215bd4","#dc2626","#008269","#7c3aed","#c78c11","#64748b"][i],
+   data:selected.map(d=>{
+     const a=d.accounts.find(a=>a.id===input("Candidate").value)!;
+     return 100*(s==="Cash"?a.cash/a.value:(a.weights as Record<string,number>)[s]);
+   })})):lines;
  const C=(window as unknown as {Chart:typeof Chart}).Chart;
  el("Note").textContent=dates[0]+" – "+end.date+" · "+dates.length+" closes · "+(origin?"From initial cash":"From first selected close")+
     (rolling&&span<Number(view.slice(4))?" · More sessions needed for rolling Sharpe":"");

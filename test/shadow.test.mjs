@@ -102,7 +102,7 @@ test("all chart modes, isolated replay and private GET-only account comparison",
  const page=await b.newPage(),unexpected=[],errors=[];
  page.on("pageerror",e=>errors.push(e.message));
  const dates=["2026-12-22","2026-12-23","2026-12-24","2026-12-28"];
- const days=dates.map((d,k)=>({date:d,qqq:100000+500*k,accounts:M.versions.map((v,i)=>({id:v.id,value:100000+100*k*(1+i),weights:book,fees:5,rebalances:1,distributions:0,trades:[]}))}));
+ const days=dates.map((d,k)=>({date:d,qqq:100000+500*k,accounts:M.versions.map((v,i)=>({id:v.id,value:100000+100*k*(1+i),cash:1000+ k*(1+i),weights:{TQQQ:.99,SQQQ:0,TLT:0,JEPQ:0,BIL:0},fees:5,rebalances:1,distributions:0,trades:[]}))}));
  const version=JSON.parse(readFileSync("data/versions.json")).versions[0];
  await page.route("**/*",r=>{
    const u=new URL(r.request().url());
@@ -130,8 +130,13 @@ test("all chart modes, isolated replay and private GET-only account comparison",
  await page.waitForFunction(()=>document.querySelector("#shadowAccount").textContent.includes("normalized"),null,{timeout:12000});
  assert.deepEqual((await chart()).at(-1),[100000,101000,99000,102000]);
  for(const mode of ["daily","relative","drawdown","roll30","roll60","roll90","allocation"]){
-    await page.selectOption("#shadowView",mode);assert.equal((await chart()).length,mode==="allocation"?5:8);
-    if(mode==="allocation")for(const v of M.versions)await page.selectOption("#shadowCandidate",v.id);
+    await page.selectOption("#shadowView",mode);assert.equal((await chart()).length,mode==="allocation"?6:8);
+    if(mode==="allocation")for(const v of M.versions){
+      await page.selectOption("#shadowCandidate",v.id);
+      const values=await chart();
+      assert.equal(values.at(-1)[0],1);
+      assert.equal(values.reduce((s,a)=>s+a.at(-1),0),100);
+    }
  }
  await page.selectOption("#shadowRange","custom");await page.fill("#shadowStart","2026-12-24");await page.locator("#shadowStart").dispatchEvent("change");
  assert.equal((await chart())[0].length,2);
