@@ -1,85 +1,32 @@
-name: Daily portfolio verification
+name: Read-only market status verification
 on:
-  schedule:
-    - cron: '30 22 * * 1-5'
   workflow_dispatch:
-permissions:
-  contents: read
+permissions: {}
 jobs:
-  verify:
+  probe:
+    if: github.ref == 'refs/heads/test/market-status-a307eea'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-    outputs:
-      date: ${{ steps.window.outputs.date }}
-      stage: ${{ steps.check.outputs.stage }}
+    timeout-minutes: 2
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - id: window
-        run: python3 alerts/close_watch.py session
-      - uses: actions/setup-node@v4
-        if: steps.window.outputs.date
-        with:
-          node-version: 24
-      - if: steps.window.outputs.date
-        run: npm ci --ignore-scripts --no-audit --no-fund
-      - id: check
-        if: steps.window.outputs.date
+      - name: Confirm clock and configuration using GET only
         env:
-          SESSION: ${{ steps.window.outputs.date }}
+          TOKEN: ${{ secrets.PAPER_ACCESS_TOKEN }}
         run: |
-          for attempt in 1 2 3; do
-            if node shadow/check-close.mts "$SESSION"; then exit 0; fi
-            if [[ $attempt == 3 ]]; then exit 1; fi
-            sleep 300
-          done
-  account:
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 18
-    outputs:
-      date: ${{ steps.window.outputs.date }}
-      issue: ${{ steps.read.outputs.issue }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - id: window
-        run: python3 alerts/close_watch.py session
-      - id: read
-        if: steps.window.outputs.date
-        env:
-          SESSION: ${{ steps.window.outputs.date }}
-          PAPER_WORKER_URL: ${{ secrets.PAPER_WORKER_URL }}
-          PAPER_ACCESS_TOKEN: ${{ secrets.PAPER_ACCESS_TOKEN }}
-        run: |
-          for attempt in 1 2 3; do
-            if python3 -I alerts/reconcile_account.py; then exit 0; fi
-            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || $attempt == 3 ]]; then exit 1; fi
-            sleep 300
-          done
-  notify:
-    needs: [verify, account]
-    if: always() && (needs.verify.result != 'success' || needs.account.result != 'success') && github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Report failure independently on both channels
-        env:
-          SESSION: ${{ needs.verify.outputs.date || needs.account.outputs.date }}
-          STAGE: ${{ needs.verify.outputs.stage }}
-          PUBLIC_RESULT: ${{ needs.verify.result }}
-          ACCOUNT_RESULT: ${{ needs.account.result }}
-          ACCOUNT_ISSUE: ${{ needs.account.outputs.issue }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          SMTP_HOST: ${{ secrets.SMTP_HOST }}
-          SMTP_PORT: ${{ secrets.SMTP_PORT }}
-          SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_PASS: ${{ secrets.SMTP_PASS }}
-          ALERT_TO: ${{ secrets.ALERT_TO }}
-        run: python3 alerts/close_watch.py notify
+          node <<'JS'
+          const assert=require('node:assert/strict');
+          async function get(path){
+            assert(['/market-session','/config'].includes(path));
+            const response=await fetch('https://tqqq-paper-trader.csreenath-rgb.workers.dev'+path,{method:'GET',redirect:'error',headers:{'x-access-token':process.env.TOKEN}});
+            assert(response.ok,'HTTP '+response.status);
+            return response.json();
+          }
+          (async()=>{
+            const s=await get('/market-session');
+            assert(Math.abs(s.now-Date.now())<90000);
+            assert(s.sessions.length>0 && s.previous<s.today && typeof s.open==='boolean');
+            console.log('Verified market clock',s.today,s.open,s.previous,new Date(s.sessions[0].close).toISOString());
+            const c=await get('/config');
+            assert(c.revision===2 && c.activeStrategy?.params);
+            console.log('Worker configuration unchanged at revision 2');
+          })()
+          JS
