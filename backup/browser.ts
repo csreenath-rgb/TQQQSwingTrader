@@ -1,5 +1,6 @@
 import { z } from "zod";
 export { ownerPanel } from "../owner/browser";
+export { marketView } from "../owner/market";
 export { monitor } from "../owner/alignment";
 export { notifications } from "../owner/notificationPanel";
 export { worker } from "../owner/preferences";

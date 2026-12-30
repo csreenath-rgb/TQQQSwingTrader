@@ -247,7 +247,7 @@
     return p;
   }
   function disableOutputs(value){
-    for(const id of ["btnSave","btnUpdate","btnExportVers","btnExportCfg","btnPdf","btnExportMd","btnPaperExec","paperActiveSel","applyAlertList","btnExportStrats"]){
+    for(const id of ["btnSave","btnUpdate","btnExportVers","btnExportCfg","btnPdf","btnExportMd","btnPaperSave","paperActiveSel","applyAlertList","btnExportStrats"]){
       if($(id))$(id).disabled=value;
     }
   }
@@ -474,7 +474,7 @@
       lastRun=null;
       if(chart) chart.destroy(); chart=null;
       for(const key of ["kpis","cmpTable","chartNote","windowNote","signalAsOf","sigState","sigScore","sigBreak","sigAlloc","sigRebal","taxNote"]) if($(key)) $(key).textContent="";
-      disableOutputs(true);
+      disableOutputs(true);renderPaperState();
       $("summary").textContent=e.message;
       const s = $("runStamp"); if (s) s.textContent = "Error: " + e.message;
       setNL("Backtest error: " + e.message + " (press F12 → Console for details)", true);
@@ -922,7 +922,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   function currentTargets() { return lastRun ? targetsForParams(readParams()) : []; }
   let revision=null, snapshot=null;
   function localSelection(){
-    const id=paperCfg.activeId;
+    const id=paperCfg.activeId || $("paperActiveSel")?.value;
     if(!id||id==="__worker")return workerActive;
     if(id==="__current")return {name:"Current controls",params:readParams()};
     return versions.find(x=>x.id===id);
@@ -972,14 +972,55 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   function paperActiveParams(){
     return workerActive&&{name:workerActive.name,params:{...DEFAULTS,...workerActive.params,endDate:D.dates.at(-1)}};
   }
+  let marketData=null, marketRequest=0, paperLog=null, savingStrategy=false, submitting=false;
+  function marketState(){
+    return StrategyBackup.marketView(marketData,D.dates.at(-1),workerActive,workerActiveSince,paperLog);
+  }
+  function connectedPaper(){return !!(paperCfg.url && (paperCfg.token||ownerSession()));}
+  function draftSelection(){
+    const a=localSelection();
+    return $("paperActiveSel").value!=="__worker" && !!a && (!workerActive || a.id!==workerActive.id ||
+      a.name!==workerActive.name || Object.keys({...DEFAULTS,...a.params,...workerActive.params}).some(k=>
+       !["startDate","endDate"].includes(k) && JSON.stringify(a.params[k]??DEFAULTS[k])!==JSON.stringify(workerActive.params[k]??DEFAULTS[k])));
+  }
+  function renderPaperState(){
+    if(!$("btnPaperSave"))return;
+    const connected=connectedPaper(), state=marketState(), a=localSelection(),draft=draftSelection();
+    $("paperConfirmed").textContent=connected&&workerActive?"Confirmed on Worker · "+workerActive.name:"No confirmed Worker strategy";
+    $("paperPending").textContent=!a?"Select an available strategy.":draft?"Unsaved selection · "+a.name+" · Save to change scheduled trading.":connected?state.pending:"";
+    $("paperMarket").textContent=connected?state.market:"Connect for live market status";
+    $("paperNext").textContent=connected?state.next:"";
+    const blocked=!connected?"Sign in or connect to the Worker.":state.reason||
+      (!workerActive?"Verify a Worker strategy first.":draft?"Save your selection before rebalancing.":discrepancy());
+    $("paperBlock").textContent=blocked;
+    const busy=savingStrategy||submitting||$("paperActiveSel").disabled;
+    $("btnPaperExec").disabled=!!blocked||!lastRun||busy;
+    $("btnPaperSave").disabled=!draft||!connected||revision==null||busy;
+  }
+  async function refreshMarket(){
+    const ticket=++marketRequest;
+    let value=null;
+    if(connectedPaper())try{
+      value=await workerRequest("/market-session",{cache:"no-store",signal:AbortSignal.timeout(10000)});
+    }catch{}
+    if(ticket!==marketRequest)return false;
+    marketData=value;renderPaperState();
+    return !marketState().reason;
+  }
   async function pushActiveStrategy() {
-    if(settingsProblem(readParams()))return;
-    const a = localSelection(); if(!a)return;
+    if($("btnPaperSave").disabled||!connectedPaper())return;
+    const a=localSelection();
+    if(!a||!draftSelection())return;
     const issue=settingsProblem({...DEFAULTS,...a.params});
     if(issue)return setPaperStatus(issue,true);
-    if (!paperCfg.url) { setPaperStatus("Active strategy set locally: " + a.name + ". Connect the Worker to auto-apply to scheduled rebalancing.", false); return; }
-    try { await paperFetch("/config", { method: "POST", body: JSON.stringify({ activeStrategy: { id:a.id, name: a.name, params: a.params } }) }); setPaperStatus("Active strategy saved to Worker: " + a.name + " — used by the manual button and the scheduled rebalance."); }
-    catch (e) { setPaperStatus("Set locally; couldn't reach Worker: " + e.message, true); }
+    savingStrategy=true;renderPaperState();
+    try {
+      await paperFetch("/config",{method:"POST",body:JSON.stringify({activeStrategy:{id:a.id,name:a.name,params:a.params}})});
+      setPaperStatus("Active strategy saved to Worker. No manual orders submitted.");
+    }catch(e){
+      setPaperStatus("Save not confirmed. "+e.message,true);
+      await checkAlignment();
+    }finally{savingStrategy=false;renderPaperState();}
   }
   let checkAlignment, refreshDelivery;
   async function paperFetch(path, opts) {
@@ -1045,11 +1086,21 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     }
   }
   async function paperExecute() {
-    if(!lastRun||!await checkAlignment()||!workerActive||discrepancy())return setPaperStatus(discrepancy()||"Verify the Worker strategy first.",true);
+    if($("btnPaperExec").disabled||submitting)return;
+    submitting=true;renderPaperState();
+    try{
+      if(!await refreshMarket())return setPaperStatus(marketState().reason,true);
+      await submitConfirmedStrategy();
+    }finally{submitting=false;renderPaperState();}
+  }
+  async function submitConfirmedStrategy() {
+    if(!lastRun||!await checkAlignment()||!workerActive||draftSelection()||discrepancy())return setPaperStatus(discrepancy()||"Verify the Worker strategy first.",true);
     const active = paperActiveParams();
     const targets = targetsForParams(active.params);
     if (!targets.length) { setPaperStatus("Run a backtest first.", true); return; }
     if (!window.confirm("Rebalance your Alpaca PAPER account to “" + active.name + "”: " + targets.map(t => t.symbol + " " + Math.round(t.weight * 100) + "%").join(", ") + " ?")) return;
+    const confirmedRevision=revision;
+    if(!await refreshMarket()||revision!==confirmedRevision||draftSelection())return setPaperStatus(marketState().reason||"Strategy changed. Review before submitting.",true);
     setPaperStatus("Submitting orders&hellip;");
     try {
       const r = await paperFetch("/rebalance", { method: "POST", body: JSON.stringify({ targets, revision, asOf:D.dates.at(-1) }) });
@@ -1235,17 +1286,21 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
   }
   function renderPaperPanel() {
     $("paperHost").innerHTML =
-      "<div class='callout'>Executes the strategy's current target allocation on an <b>Alpaca paper</b> account via your own Cloudflare Worker (your keys stay in the worker, never in this page). See <code>paper-worker/README.md</code> to deploy it. Live trading runs on the <b>hosted site</b>; this in-app preview can't reach external services. The Worker also <b>auto-rebalances</b> the active strategy every weekday: before the open for &ldquo;next session's open&rdquo; strategies, or ~15 minutes before the close for &ldquo;same day&rdquo; strategies.</div>" +
+      "<div class='callout'><strong id='paperMarket'></strong><div id='paperNext'></div><div id='paperConfirmed'></div><div id='paperPending' role='status'></div></div>" +
       "<div class='ctl'><label>Worker URL</label><input id='paperUrl' placeholder='https://your-worker.workers.dev' style='width:230px'></div>" +
       "<div class='ctl'><label>Owner token for enrollment</label><input type='password' autocomplete='off' id='paperToken' placeholder='Only for first setup' style='width:230px'></div>" +
-      "<div class='ctl'><label>Active strategy <span class='hint'>(paper &amp; auto-rebalance)</span></label><select id='paperActiveSel' style='width:230px'></select></div>" +
-      "<div class='btn-row'><button class='btn' id='btnPaperConnect'>Save &amp; connect</button><button class='btn primary' id='btnPaperExec'>Rebalance to Worker strategy at prior close</button><button class='btn' id='btnPaperHistory'>Trade history</button><button class='btn ghost' id='btnPaperDry'>Preview scheduled trade (dry run)</button><button class='btn ghost' id='btnPaperNotify'>Send test notification</button></div>" +
+      "<div class='ctl'><label for='paperActiveSel'>Paper strategy</label><select id='paperActiveSel' style='width:230px'></select></div>" +
+      "<div class='btn-row'><button class='btn' id='btnPaperConnect'>Save &amp; connect</button><button class='btn primary' id='btnPaperSave' disabled>Save active strategy</button></div><p class='hint'>Saving updates scheduled trading, even when the market is closed. Manual rebalancing requests immediate paper orders.</p><div id='paperBlock' class='legend-note'></div><div class='btn-row'><button class='btn' id='btnPaperExec' disabled>Rebalance now using prior close</button><button class='btn' id='btnPaperHistory'>Trade history</button><button class='btn ghost' id='btnPaperDry'>Preview scheduled trade (dry run)</button><button class='btn ghost' id='btnPaperNotify'>Send test notification</button></div>" +
       "<div class='nl-status' id='paperStatus'></div><div id='paperResult'></div><div id='paperHistory'></div><div id='paperAccount' style='margin-top:10px'></div><div id='recoveryTracker' role='status' aria-live='polite' style='margin:10px 0'></div><div id='paperRuns' style='margin-top:10px'></div>";
     $("paperUrl").value = paperCfg.url || ""; $("paperToken").value = paperCfg.token || "";
     const pas = $("paperActiveSel");
-    if (pas) { renderPaperActiveSel(); pas.onchange = () => { paperCfg.activeId = pas.value; savePaperCfg(); if (pas.value !== "__worker") pushActiveStrategy(); else setPaperStatus("Following the Worker's active strategy: " + (workerActive ? workerActive.name : "—")); }; }
-    $("btnPaperConnect").onclick = () => { publishedAlerts=null; lastHistory=null; revision=null; workerActive=null; snapshot=null; paperCfg.url = $("paperUrl").value.trim(); paperCfg.token = $("paperToken").value.trim(); savePaperCfg(); checkAlignment().then(()=>paperConnect()); backup?.retry(); };
+    if (pas) { renderPaperActiveSel(); pas.onchange = () => { paperCfg.activeId = pas.value; savePaperCfg(); setPaperStatus("");renderPaperState();checkAlignment.preview(); }; }
+    $("btnPaperSave").onclick=pushActiveStrategy;
+    $("btnPaperConnect").onclick = () => { marketData=null;paperLog=null;workerActiveSince=null;publishedAlerts=null; lastHistory=null; revision=null; workerActive=null; snapshot=null; paperCfg.url = $("paperUrl").value.trim(); paperCfg.token = $("paperToken").value.trim(); savePaperCfg(); renderPaperActiveSel();refreshMarket();checkAlignment().then(()=>paperConnect()); backup?.retry(); };
     $("btnPaperExec").onclick = paperExecute;
+    window.setInterval(()=>{if(!document.hidden)refreshMarket();},60000);
+    window.setInterval(()=>{if(!document.hidden)renderPaperState();},10000);
+    document.addEventListener("visibilitychange",()=>{if(!document.hidden)refreshMarket();});
     $("btnPaperHistory").onclick = paperHistory;
     $("btnPaperDry").onclick = paperDryRun;
     refreshDelivery = StrategyBackup.notifications(paperFetch, () => !!ownerSession());
@@ -1281,6 +1336,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     const host = $("paperRuns"); if (!host) return;
     try {
       const log=await paperFetch("/runs");
+      paperLog=Array.isArray(log.runs)?log.runs:null;renderPaperState();
       renderRecovery(log.recovery);
       const job=log.recovery;
       const signature=JSON.stringify(job?[job.session,job.status,job.results.map(a=>[a.orderId,a.status,a.filled])]:[]);
@@ -1318,13 +1374,14 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
       const missing=new Option("Selection unavailable",id);
       missing.disabled=true; pas.add(missing);
     }
-    pas.value=id;
+    pas.value=id;renderPaperState();
   }
   // On load: read the Worker's active strategy; open the dashboard on it (unless a "Default on open" was chosen
   // in this browser), then connect the paper panel so the actual-vs-simulated overlay is visible immediately.
   async function paperBootstrap(keepControls = false) {
     if (!paperCfg.url || (!paperCfg.token && !ownerSession())) return;
     refreshDelivery();
+    refreshMarket();
     try {
       await paperFetch("/config");
       let dv = null; try { dv = localStorage.getItem("lrs_default_version"); } catch (e) {}

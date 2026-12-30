@@ -1,3 +1,4 @@
+import { marketSnapshot } from "../owner/market.ts";
 import { checkpoint, enqueue, queuedAlerts } from "../owner/alertQueue.ts";
 import { dispatch } from "../backup/worker.ts";
 import { owner, session } from "../owner/worker.ts";
@@ -419,6 +420,15 @@ export default {
     }
     if (!signedIn) { const t = req.headers.get("x-access-token") || url.searchParams.get("token"); if (!env.ACCESS_TOKEN || t !== env.ACCESS_TOKEN) return json({ error: "unauthorized" }, 403, o); }
     try {
+      if (url.pathname === "/market-session" && req.method==="GET") {
+        const clock=await alpaca(env,"/v2/clock");
+        const ms=Date.parse(clock.timestamp);
+        if(!Number.isFinite(ms)||Math.abs(Date.now()-ms)>90000)return json({error:"Broker clock unavailable."},503,o);
+        const rows=await alpaca(env,"/v2/calendar?start="+etDate(ms-14*864e5)+"&end="+etDate(ms+14*864e5));
+        const response=json(marketSnapshot(clock,rows,etDate(ms)),200,o);
+        response.headers.set("Cache-Control","private, no-store");
+        return response;
+      }
       if (url.pathname === "/health") return json({ ok: true, kv: !!env.CONFIG, scheduler: "cloudflare-cron", telegram: !!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID), instantEmail: !!(env.GH_DISPATCH_TOKEN && env.GH_REPO) }, 200, o);
       if (url.pathname === "/config") {
         if(req.method==="POST"){
@@ -537,8 +547,10 @@ export default {
         const now=new Date(), {today,days}=await tradingDays(env,now);
         const previous=days.filter(d=>d<today).pop();
         const clock=await alpaca(env,"/v2/clock");
-        if(!days.includes(today)||!clock.is_open||!previous||body.asOf!==previous)
-          return json({error:"Manual execution requires an open session and the latest completed session in the dashboard."},409,o);
+        if(!days.includes(today))return json({error:"No exchange session today. Manual orders are unavailable."},409,o);
+        if(clock.is_open!==true)return json({error:"Market closed. Manual orders require an open session."},409,o);
+        if(!previous)return json({error:"Cannot verify the prior trading session. Try again later."},409,o);
+        if(body.asOf!==previous)return json({error:"Dashboard data is out of date. Refresh to the "+previous+" close."},409,o);
         const p=act.params;
         const series=await loadSeries(env,today,previous,[p],days);
         const expected=validTargets(toTargets(computeTarget(series,p),p.anchorKey));

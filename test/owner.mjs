@@ -62,7 +62,7 @@ try {
     if (session) lastSession = session;
     if (path === "/owner/login") proof = JSON.parse(body);
     if (path === "/owner/save") { stored = JSON.parse(body); writes++; }
-    if (["/account","/config","/runs","/strategy-backup"].includes(path)) {
+    if (["/market-session","/account","/config","/runs","/strategy-backup"].includes(path)) {
       if (path === "/config" && request.method() === "POST") configWrites++;
       assert.equal((await call("/owner/read",session)).status,200);
       if (path === "/config") {
@@ -130,6 +130,9 @@ try {
     console.log("PASS live comparison, mismatches, fallback, invalid configuration and read-only checks");
     const id = versions.versions[0].id;
     await page.selectOption("#cfgVerSel",id);
+    await page.selectOption("#paperActiveSel","__current");
+    assert.equal(configWrites,0);
+    await page.click("#btnPaperSave");
     await page.selectOption("#paperActiveSel",id);
     await page.uncheck('[data-alert="'+id+'"]');
   }
