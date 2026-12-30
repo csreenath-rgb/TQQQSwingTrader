@@ -1298,7 +1298,6 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     $("btnPaperSave").onclick=pushActiveStrategy;
     $("btnPaperConnect").onclick = () => { marketData=null;paperLog=null;workerActiveSince=null;publishedAlerts=null; lastHistory=null; revision=null; workerActive=null; snapshot=null; paperCfg.url = $("paperUrl").value.trim(); paperCfg.token = $("paperToken").value.trim(); savePaperCfg(); renderPaperActiveSel();refreshMarket();checkAlignment().then(()=>paperConnect()); backup?.retry(); };
     $("btnPaperExec").onclick = paperExecute;
-    window.setInterval(()=>{if(!document.hidden)refreshMarket();},60000);
     window.setInterval(()=>{if(!document.hidden)renderPaperState();},10000);
     document.addEventListener("visibilitychange",()=>{if(!document.hidden)refreshMarket();});
     $("btnPaperHistory").onclick = paperHistory;
@@ -1330,7 +1329,7 @@ TQQQ 55% | SQQQ 15% | JEPQ 30%
     line("div","Last check "+new Date(job.updated).toLocaleString()+(job.monitoring&&!job.active?" · Monitoring accepted orders only. New submissions frozen.":job.active?" · Automatic recovery on existing Worker ticks (every 5 min from 13:00 to 20:55 UTC on weekdays)":""));
   }
   window.setInterval(()=>{
-    if(!document.hidden&&paperCfg.url&&(paperCfg.token||ownerSession()))paperRuns();
+    if(!document.hidden&&connectedPaper()){ refreshMarket();paperRuns(); }
   },60000);
   async function paperRuns(initial=false) {
     const host = $("paperRuns"); if (!host) return;
