@@ -242,8 +242,10 @@
     const cap=t.vol<40?85:t.vol<60?70:t.vol<=80?55:35;
     if(enginePct<=cap)return t;
     const scale=cap/enginePct;
+    // BIL from the bear filter belongs to the engine sleeve. Scale it
+    // before adding the capital released by the volatility cap.
     return {...t,tqqq:t.tqqq*scale,sqqq:t.sqqq*scale,tlt:t.tlt*scale,
-      bil:t.bil+(enginePct-cap)/100};
+      bil:t.bil*scale+(enginePct-cap)/100};
   }
   function runBacktest(data, p, dynamic=false, pathOnly=null) {
     if(dynamic && (p.anchorKey!=="jepq"||!data.anchors?.bil))return {error:"Volatility comparison needs JEPQ and BIL."};

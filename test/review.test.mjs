@@ -113,6 +113,37 @@ test("Worker migrates legacy settings and rejects stale writes and manual reques
   }finally{await mf.dispose()}
 });
 
+test("existing BIL participates in the volatility reduction exactly once",()=>{
+  const base=Object.freeze({tqqq:.42,sqqq:0,tlt:0,jepq:.30,bil:.28,vol:85});
+  const capped=E.volatilityAllocation(base,70);
+  assert.equal(capped.tqqq,.21);
+  assert.equal(capped.bil,.49);
+  for(const vol of [39,40,59.99,60,80,80.01]){
+    for(const bil of [0,.28,.7]){
+      const x=E.volatilityAllocation({...base,vol,bil,tqqq:.7-bil},70);
+      assert.equal(x.jepq,.3);
+      assert(Math.abs(x.tqqq+x.bil-.7)<1e-10);
+      assert(x.bil>=bil-1e-10 && x.bil<=.7+1e-10);
+    }
+  }
+});
+
+test("bear filter and dynamic volatility fully fund every allocation",()=>{
+  const data=load("data/strategy_data.json");
+  const p={...load("data/comparison_versions.json").find(v=>v.dynamic).params,
+    bearShortOnly:true,startDate:"2022-01-03",endDate:"2026-12-28"};
+  for(const path of [0,7,14]){
+    const r=E.runBacktest(data,p,true,path);
+    assert(!r.error,r.error);
+    assert(r.rebalEvents.some(t=>t.cashHedge && t.vol>=60));
+    for(const t of [...r.rebalEvents,...r.wHist]){
+      const weights=[t.tqqq,t.sqqq,t.jepq,t.tlt,t.bil];
+      assert(weights.every(w=>w>=0 && w<=1));
+      assert(Math.abs(weights.reduce((a,b)=>a+b)-1)<1e-9);
+    }
+  }
+});
+
 test("dynamic comparison keeps 30% anchor and directs risk reductions to BIL",()=>{
   const base={tqqq:.49,sqqq:.21,tlt:0,jepq:.3,bil:0};
   for(const [vol,cap] of [[39,.7],[40,.7],[59.99,.7],[60,.55],[80,.55],[80.01,.35]]){
