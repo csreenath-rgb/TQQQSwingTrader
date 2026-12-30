@@ -258,14 +258,14 @@ details summary{cursor:pointer;font-weight:600;font-size:12.5px;color:var(--acce
         <p class="legend-note" id="shadowStatus" role="status">Checking verified closes…</p>
         <div class="btn-row">
           <select id="shadowView" aria-label="Performance chart"><option value="growth">Portfolio value</option><option value="drawdown">Drawdown</option><option value="daily">Daily returns</option><option value="relative">Return gap vs 85/15</option><option value="allocation">Asset allocation</option><option value="roll30">30-session Sharpe</option><option value="roll60">60-session Sharpe</option><option value="roll90">90-session Sharpe</option></select>
-          <select id="shadowCandidate" aria-label="Allocation portfolio" hidden><option value="ref85">85/15</option><option value="balanced70">70/30</option><option value="vol70">70/30 · Volatility target</option></select>
+          <select id="shadowCandidate" aria-label="Allocation portfolio" hidden></select>
         </div>
         <div id="shadowPlot" class="chart-wrap short" hidden><canvas id="shadowChart"></canvas></div>
         <div class="legend-note" id="shadowNote"></div>
         <div class="scroll-x"><table class="cmp" id="shadowTable"></table></div>
         <p class="legend-note" id="shadowAccount"></p>
         <details><summary>Virtual transaction log</summary><pre id="shadowTrades" style="white-space:pre-wrap;max-height:280px;overflow:auto"></pre></details>
-        <p class="hint">Each portfolio starts with $100,000. Signals use the bar ending 15 minutes before the close. Virtual fills use the next five-minute bar, with 0.05% trading costs. End-of-day values are pretax and include ex-date distributions. QQQ is a buy-and-hold benchmark. Ratios use a 4.3% annual hurdle. Sharpe and Sortino need 30 returns, Calmar needs 252. No orders are submitted.</p>
+        <p class="hint">Dashed lines show the three Bear variants. New targets use BIL in place of SQQQ when QQQ is at or above its 200-day average. Overlapping lines indicate matching performance. Bear results through Dec 29, 2026 were reconstructed from historical prices. Each portfolio starts with $100,000. Signals use the bar ending 15 minutes before the close. Virtual fills use the next five-minute bar, with 0.05% trading costs. End-of-day values are pretax and include ex-date distributions. QQQ is a buy-and-hold benchmark. Ratios use a 4.3% annual hurdle. Sharpe and Sortino need 30 returns, Calmar needs 252. No orders are submitted.</p>
       </section>
 
       <!-- ALERTS / SETUP -->

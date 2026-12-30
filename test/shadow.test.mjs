@@ -15,7 +15,7 @@ const events=Object.fromEntries(M.symbols.map(s=>[s,{split:1,dividend:0}]));
 function source(date,now){
  const end=Q.closes[date];
  return {plan:async()=>({date,observed:now,at:end-900,price:100,vix:20,versions:M.versions,
-   signals:M.signals(Array.from({length:221},(_,i)=>100+Math.sin(i)*.3),20)}),
+   signals:M.signals(Array.from({length:221},(_,i)=>100+Math.sin(i)*.3),20,Array(221).fill(100))}),
    fill:async()=>({quotes:book,events,at:end-600}),close:async()=>book};
 }
 async function dbFor(t){
@@ -25,6 +25,24 @@ async function dbFor(t){
  for(const q of readFileSync("shadow/schema.sql","utf8").split(";"))if(q.trim())await db.prepare(q).run();
  return db;
 }
+test("six independent candidates respect the QQQ threshold and volatility cap",()=>{
+ const h=Array.from({length:221},(_,i)=>100+(i%2)*10);
+ const q=Array(221).fill(100);
+ const above=M.signals(h,20,q),below=M.signals(h,20,[...q.slice(1),99]);
+ assert.equal(above.length,6);
+ assert.throws(()=>M.signals(h,20,q.slice(1)));
+ assert.throws(()=>M.signals(h,20,[...q.slice(1),NaN]));
+ for(let k=0;k<3;k++){
+   assert.deepEqual(below[k].target,below[k+3].target);
+   assert.deepEqual(above[k].target,below[k].target);
+   assert(above[k].target.SQQQ>0);
+   const t=above[k+3].target;
+   assert.equal(t.SQQQ,0);
+   assert(Math.abs(t.BIL-above[k].target.BIL-above[k].target.SQQQ)<1e-9);
+   assert(Math.abs(Object.values(t).reduce((a,b)=>a+b)-1)<1e-9);
+ }
+ assert.deepEqual(M.versions.slice(3).map(v=>[v.params.enginePct,v.params.rebalanceBand,v.dynamic]),[[85,10,false],[70,5,false],[70,5,true]]);
+});
 test("isolated shadow accounting, splits, distributions, cost basis and missing prices",async()=>{
  const p=await source("2026-12-22",0).plan();
  const f=M.execute(p,null,book,events,p.at+300,p.at+300);
@@ -42,7 +60,7 @@ test("isolated shadow accounting, splits, distributions, cost basis and missing 
  assert(Math.abs(a.cash-before.cash-a.qty.JEPQ*.05)<1e-6);
  assert.throws(()=>M.mark(p.date,f,{...book,BIL:0},p.at+900,p.at+4500));
  assert.throws(()=>M.execute(p,null,book,events,p.at,p.at));
- const shock=M.signals(Array.from({length:221},(_,i)=>100+(i%2)*10),20);
+ const shock=M.signals(Array.from({length:221},(_,i)=>100+(i%2)*10),20,Array(221).fill(100));
  assert(Math.abs(shock[2].target.BIL-.35)<1e-8);
 });
 test("concurrent ticks, delayed bars, early close, weekend, recovery, launch reset and GET-only API",async t=>{
@@ -65,9 +83,19 @@ test("concurrent ticks, delayed bars, early close, weekend, recovery, launch res
  const read=method=>W.default.fetch(new Request("https://shadow.test/history",{method}),{LEDGER:db});
  assert.equal((await read("POST")).status,405);
  const {days}=await (await read("GET")).json();
- assert.equal(days.length,5);assert.equal(days[4].accounts.length,3);
+ assert.equal(days.length,5);assert.equal(days[4].accounts.length,6);
  assert(days[4].accounts.every(a=>a.trades.length>0));
  assert.equal(await count(),15);
+ // Simulate the immutable launch record from the original tracker.
+ await db.prepare("UPDATE shadow_steps SET body=? WHERE session='2026-12-29' AND stage=3")
+   .bind(JSON.stringify({...days[4],accounts:days[4].accounts.slice(0,3)})).run();
+ const joined=(await (await read("GET")).json()).days[4];
+ assert.equal(joined.accounts.length,6);
+ assert.deepEqual(joined.accounts.slice(0,3),days[4].accounts.slice(0,3));
+ await run(Q.closes["2026-12-30"]+3600);
+ const next=(await (await read("GET")).json()).days[5];
+ assert.equal(next.accounts.length,6);
+ for(const [i,a] of next.accounts.entries())assert(Math.abs(a.value+a.fees-joined.accounts[i].fees-joined.accounts[i].cash-Object.values(joined.accounts[i].qty).reduce((s,n)=>s+100*n,0))<1e-6);
 });
 test("all chart modes, isolated replay and private GET-only account comparison",async t=>{
  const b=await chromium.launch({channel:"chrome",headless:true});t.after(()=>b.close());
@@ -96,13 +124,14 @@ test("all chart modes, isolated replay and private GET-only account comparison",
  await page.getByText(/Awaiting first verified close/).first().waitFor({timeout:10000});
  await page.selectOption("#shadowMode","replay");
  const chart=()=>page.evaluate(()=>Chart.getChart("shadowChart").data.datasets.map(d=>d.data));
- assert.equal((await chart()).length,4);
+ assert.equal((await chart()).length,7);
  await page.fill("#paperUrl","https://mock.workers.dev");await page.fill("#paperToken","test");
  await page.click("#btnPaperConnect");
  await page.waitForFunction(()=>document.querySelector("#shadowAccount").textContent.includes("normalized"),null,{timeout:12000});
  assert.deepEqual((await chart()).at(-1),[100000,101000,99000,102000]);
  for(const mode of ["daily","relative","drawdown","roll30","roll60","roll90","allocation"]){
-    await page.selectOption("#shadowView",mode);assert.equal((await chart()).length,5);
+    await page.selectOption("#shadowView",mode);assert.equal((await chart()).length,mode==="allocation"?5:8);
+    if(mode==="allocation")for(const v of M.versions)await page.selectOption("#shadowCandidate",v.id);
  }
  await page.selectOption("#shadowRange","custom");await page.fill("#shadowStart","2026-12-24");await page.locator("#shadowStart").dispatchEvent("change");
  assert.equal((await chart())[0].length,2);

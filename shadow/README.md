@@ -2,6 +2,12 @@
 
 The shadow Worker has a separate D1 database and no broker bindings. Its scheduled handler is the only application writer. Public GET /history returns simulated history and health. GET /verify checks the latest close against market data. Neither endpoint receives account data.
 
+## Six portfolios
+
+The three original candidates retain their configurations and history. Their Bear counterparts inherit the same settings with the 200-session QQQ filter enabled. The final observation is the completed five-minute bar at the decision cutoff, aligned with 199 prior adjusted closes. At or above the average the hedge goes to BIL. Below it the regular strategy applies. Dynamic 70/30 uses the corrected BIL calculation and the same 5% band as the original dynamic candidate.
+
+The bear-only supplement in bear-history.json was reconstructed from public price bars through December 29, 2026, including the separate replay period. The original three accounts matched exactly on each date. It supplies missing accounts and signals on those legacy dates only. From December 30 all six are recorded together. Original database records remain immutable. The dashboard requests /history?series=6&after= for pagination. Older three-series tabs retain their prior response shape. Daily verification checks all six and QQQ.
+
 ## Operation
 
 - Frozen comparison versions start with $100,000 each on 2026-12-29. December 22–28 is a separate four-session validation replay. Keep historical and forward balances separate.

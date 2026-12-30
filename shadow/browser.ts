@@ -1,5 +1,5 @@
 import type {Close} from "./model";
-import versions from "../data/comparison_versions.json";
+import {versions} from "./candidates";
 import type {Chart} from "chart.js";
 const host="https://tqqq-shadow-ledger.csreenath-rgb.workers.dev/history";
 type Feed={launch:string,expected?:string,days:Close[],last:{stage:number,session:string}|null,status:{issue:string|null,checked:string}|null};
@@ -58,7 +58,7 @@ function render(){
  const actual=dates.map(d=>account.get(d));
  if(actual.every(x=>x!==undefined)){
    const values=(actual as number[]).map(v=>100000*v/actual[0]!);
-   series.push({name:"Alpaca · rebased",color:"#d97706",values,id:"alpaca"});
+   series.push({name:"Alpaca · rebased",color:"#dd5600",values,id:"alpaca"});
    const ref=series[0].values;
    el("Account").textContent="Alpaca normalized to $100,000 at the first shared close. Return gap vs 85/15 over shared closes "+pct(values.at(-1)!/values[0]-ref.at(-1)!/ref[0])+". Deposits and withdrawals affect the comparison.";
  }else el("Account").textContent=account.size?"Alpaca history incomplete for this interval. Select a shorter shared interval.":"Sign in to add your read-only Alpaca equity history.";
@@ -90,7 +90,7 @@ function render(){
   const value=a[key]-(prior?.accounts.find(x=>x.id===s.id)?.[key]??0);return key==="rebalances"?String(value):money(value);
  }));
  if(span>=60){
-   const sorted=series.slice(0,3).map((s,i)=>({name:s.name,growth:s.values.at(-1)!/base(s),risk:Math.min(...dds[i]),sortino:ratio(tracks[i],span,true),
+   const sorted=series.slice(0,versions.length).map((s,i)=>({name:s.name,growth:s.values.at(-1)!/base(s),risk:Math.min(...dds[i]),sortino:ratio(tracks[i],span,true),
     recovery:dds[i].reduce(([n,m],v)=>[v<0?n+1:0,Math.max(m,v<0?n+1:0)],[0,0])[1]}));
    const top=(key:"growth"|"risk"|"sortino"|"recovery")=>sorted.filter(x=>Number.isFinite(x[key])).sort((a,b)=>(b[key]-a[key])*(key==="recovery"?-1:1))[0]?.name??"—";
    el("Account").textContent+=" Leaders · return "+top("growth")+" · smallest loss "+top("risk")+" · Sortino "+top("sortino")+" · shortest underwater streak "+top("recovery")+".";
@@ -98,7 +98,9 @@ function render(){
  const view=input("View").value;
  const relative=view==="relative",daily=view==="daily",rolling=view.startsWith("roll"),allocation=view==="allocation";
  const ref=series[0];
- const lines=series.map((s,i)=>({label:s.name,borderColor:s.color,backgroundColor:s.color,borderWidth:2,pointRadius:dates.length<20?3:0,
+ const lines=series.map((s,i)=>({label:s.name,borderColor:s.color,backgroundColor:s.color,borderWidth:2,borderDash:s.id.startsWith("bear")?[6,4]:[],
+   pointStyle:s.id.startsWith("bear")?"triangle" as const:"circle" as const,
+   pointRadius:dates.length<20?(s.id.startsWith("bear")?6:3):0,
    data:s.values.map((x,k)=>{
     if(view==="growth")return x;
     if(view==="drawdown")return 100*dds[i][k+Number(origin)];
@@ -126,7 +128,7 @@ async function refresh(){
    let cursor="",page:Feed&{next:string|null};
    const days:Close[]=[];
    do{
-     const r=await fetch(host+"?after="+cursor,{cache:"no-store",credentials:"omit",signal:AbortSignal.timeout(15000)});
+     const r=await fetch(host+"?series=6&after="+cursor,{cache:"no-store",credentials:"omit",signal:AbortSignal.timeout(15000)});
      if(!r.ok)throw Error();
      page=await r.json();
      for(const d of page.days){
@@ -142,6 +144,8 @@ async function refresh(){
  render();
 }
 export function mount(){
+ const select=el("Candidate") as HTMLSelectElement;
+ select.replaceChildren(...versions.map(v=>new Option(v.name,v.id)));
  el("Refresh").onclick=()=>void refresh();
  for(const id of ["Mode","View","Range","Start","End","Candidate"])el(id).onchange=render;
  void refresh();

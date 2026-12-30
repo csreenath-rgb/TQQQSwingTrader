@@ -24,7 +24,7 @@ const feed=await read("/history") as Feed;
 let cursor=feed.next;
 while(cursor){
  assert(cursor===feed.days.at(-1)?.date);
- const page=await read("/history?after="+encodeURIComponent(cursor)) as Feed;
+ const page=await read("/history?series=6&after="+encodeURIComponent(cursor)) as Feed;
  assert(!page.next||page.next>cursor);
  feed.days.push(...page.days);
  cursor=page.next;
@@ -47,7 +47,7 @@ assert.equal(d.at,end);
 assert.equal(feed.plan.date,date);
 assert.equal(feed.plan.at,d.at-900);
 assert(d.observed>=d.at+3600);
-assert.deepEqual(d.accounts.map(a=>a.id),["ref85","balanced70","vol70"]);
+assert.deepEqual(d.accounts.map(a=>a.id),["ref85","balanced70","vol70","bear85","bear70","bearVol70"]);
 const near=(x:number,y:number)=>assert(Number.isFinite(x)&&Math.abs(x-y)<0.01);
 for(const a of d.accounts){
  const symbols=Object.keys(a.qty) as (keyof typeof a.qty)[];

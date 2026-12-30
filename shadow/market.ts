@@ -52,10 +52,8 @@ export function market(date:string,now:number,get:typeof fetch=fetch){
  function dailyClose(q:Feed,d:string){
    return positive(q.indicators.quote[0].close[q.timestamp.findIndex(t=>day(t)===d)]);
  }
- async function plan():Promise<Plan>{
-   const at=end-900;
-   const [t,v,h]=await Promise.all([feed("TQQQ",false),feed("^VIX",false),feed("TQQQ",true)]);
-   const price=bar(t,at),vix=bar(v,at),events=actions(h);
+ function series(h:Feed,price:number){
+   const events=actions(h);
    const adjusted=h.indicators.adjclose?.[0]?.adjclose;
    const index=new Map(h.timestamp.map((ts,i)=>[day(ts),i]));
    const expected=dates.slice(dates.indexOf(date)-220,dates.indexOf(date));
@@ -64,7 +62,13 @@ export function market(date:string,now:number,get:typeof fetch=fetch){
    // The current session's eventual close is never an input.
    const previous=dailyClose(h,expected.at(-1)!);
    history.push(positive(price*history.at(-1)!/positive(previous-events.dividend/events.later)));
-   return {date,at,observed:now,price:price*events.later,vix,signals:signals(history,vix),versions};
+   return history;
+ }
+ async function plan():Promise<Plan>{
+   const at=end-900;
+   const [t,v,h,q,qh]=await Promise.all([feed("TQQQ",false),feed("^VIX",false),feed("TQQQ",true),feed("QQQ",false),feed("QQQ",true)]);
+   const price=bar(t,at),vix=bar(v,at);
+   return {date,at,observed:now,price:price*actions(h).later,vix,signals:signals(series(h,price),vix,series(qh,bar(q,at))),versions};
  }
  async function fill(){
    const quotes={} as Book,events={} as Actions;

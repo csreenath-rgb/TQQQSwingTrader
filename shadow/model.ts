@@ -17,20 +17,24 @@ const engine=(globalThis as unknown as {Engine:{
  targetWeights:(i:number,ind:unknown,d:{tqqq:number[],vix:number[]},p:Params)=>Target;
  volatilityAllocation:(t:Target,pct:number)=>Target;
 }}).Engine;
-export const versions=candidates;
+import {versions} from "./candidates";
+export {versions};
 export function positive(n:unknown):number{
  if(typeof n!=="number"||!Number.isFinite(n)||n<=0)throw Error("Missing or invalid market value");
  return n;
 }
-export function signals(history:number[],vix:number){
+export function signals(history:number[],vix:number,qqq:number[]){
+ if(qqq.length!==history.length)throw Error("Unaligned QQQ history");
+ const window=qqq.slice(-200).map(positive);
+ const bear=window.at(-1)!<window.reduce((s,v)=>s+v,0)/200;
  if(history.length<201)throw Error("Not enough signal history");
  history.forEach(positive);
  const i=history.length-1;
  const input={tqqq:history,vix:Array(history.length).fill(positive(vix))};
  return versions.map(({id,params:p,dynamic})=>{
-   if(p.bearShortOnly||p.whipsaw||p.anchorKey!=="jepq"||p.trendBuffer||p.rebalance!=="signal")throw Error("Unsupported frozen comparison rules");
+   if(p.whipsaw||p.anchorKey!=="jepq"||p.trendBuffer||p.rebalance!=="signal")throw Error("Unsupported frozen comparison rules");
    const ind=engine.computeIndicators(history,p.smaWindow,p.rsiWindow,p.volWindow);
-   const base=engine.targetWeights(i,ind,input,p);
+   const base=engine.targetWeights(i,{...ind as object,bear:{[i]:bear}},input,p);
    const t=dynamic?engine.volatilityAllocation(base,p.enginePct):base;
    const target={TQQQ:t.tqqq,SQQQ:t.sqqq,JEPQ:t.jepq,TLT:t.tlt,BIL:t.bil};
    if(![t.h,t.vol,t.rsi].every(Number.isFinite)||Object.values(target).some(n=>!(n>=0&&n<=1))||
